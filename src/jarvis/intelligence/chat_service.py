@@ -55,6 +55,7 @@ from jarvis.monitoring.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from jarvis.core.lifecycle import LifecycleManager
+    from jarvis.intelligence.tool_orchestrator import ToolOrchestrator
     from jarvis.security.kill_switch import KillSwitchService
 
 log = get_logger(__name__)
@@ -158,6 +159,7 @@ class ChatService:
         *,
         lifecycle: "LifecycleManager | None" = None,
         kill_switch: "KillSwitchService | None" = None,
+        orchestrator: "ToolOrchestrator | None" = None,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
         self._settings = settings
@@ -165,6 +167,7 @@ class ChatService:
         self._router = router
         self._lifecycle = lifecycle
         self._kill_switch = kill_switch
+        self._orchestrator = orchestrator
         self._id_factory = id_factory or default_request_id
 
         self._max_concurrent = int(settings.chat_max_concurrent_generations)
@@ -383,6 +386,12 @@ class ChatService:
 
     async def _consume(self, active: _ActiveChat) -> None:
         request_id = active.request_id
+        provider_override = (active.provider_override or "").strip().lower()
+        is_local_or_default = provider_override in {"", "auto", "ollama", "local"}
+        if self._orchestrator is not None and is_local_or_default:
+            await self._consume_orchestrated(active)
+            return
+
         public_seq = 0
         expected_provider_seq = 0
         routed = False
@@ -482,6 +491,38 @@ class ChatService:
             await self._publish_failed(
                 active, "chat stream ended without a terminal event"
             )
+
+    async def _consume_orchestrated(self, active: _ActiveChat) -> None:
+        assert self._orchestrator is not None
+        request_id = active.request_id
+        try:
+            outcome = await self._orchestrator.run(
+                active.request,
+                model_override=active.model_override,
+            )
+        except TimeoutError as exc:
+            raise ChatServiceError("local tool orchestration timed out") from exc
+        active.provider = outcome.provider
+        active.model = outcome.model
+        await self._bus.publish(
+            ChatStreamStarted(
+                request_id=request_id,
+                provider=outcome.provider,
+                model=outcome.model,
+                privacy="local",
+            )
+        )
+        if outcome.content:
+            active.partial.append(outcome.content)
+            await self._set_request_state(request_id, AssistantState.SPEAKING)
+            await self._bus.publish(
+                ChatToken(
+                    request_id=request_id,
+                    seq=0,
+                    text=outcome.content,
+                )
+            )
+        await self._publish_completed(active, outcome.tokens_used)
 
     # -- Terminal event helpers ----------------------------------------------
 
