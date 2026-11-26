@@ -8,96 +8,77 @@ Rules that apply to every phase:
 - Architectural changes are explained before they are made.
 - Working modules are never rewritten without need.
 
-## Phase 1 — Native Desktop Foundation ✅ (current)
+See [JARVIS-development-plan](../JARVIS-development-plan) for full step-level
+tables, dependency graphs, and verification gates.
 
-**Scope:** entry point; configuration; logging; core event bus; service
-registry; application lifecycle; PostgreSQL connection (pooling, pre-ping,
-recovery); Alembic baseline migration; database health monitoring; PySide6
-application shell; HUD window; Workspace window; Floating assistant window;
-shared application state; independent window management (hide ≠ close ≠
-shutdown); system tray integration; security foundations (credentials via
-DPAPI, kill switch, permission policy + allowlist primitives, fail-closed
-approval service, append-only audit sink); Ollama/Groq provider **interface
-stubs**; automated tests (unit, integration, UI smoke).
+---
 
-**Exit criteria:**
+## Foundation Phases (1.0.0)
 
-- [x] `python main.py` launches the native app with tray icon.
-- [x] All three modes open, hide, close independently; mode switching never
-  restarts the engine.
-- [x] Shutdown from tray performs graceful engine shutdown.
-- [x] Live service status indicators (engine, database, providers, kill
-  switch) visible in HUD and Workspace.
-- [x] Alembic baseline migration creates the full schema (with fixed
-  embedding dimension).
-- [x] Kill switch trips and re-arms; approval requests fail closed.
-- [x] Unit, integration (DB-gated) and UI tests pass.
+- **Phase 1 — Native Desktop Foundation:** ✅ **Implemented**
+  (`main.py`, `core/`, `config/`, `database/` `0001_baseline`, `security/`
+  primitives, `desktop/` HUD/Workspace/Floating/Tray).
+- **Phase 2 — Intelligence & Durable Conversations (Stages 2.1–2.8):** ✅ **Implemented**
+  (`LLMRouter`, Ollama, Groq, `ConsentManager`, `CloudPayload`, `ChatService`,
+  `ConversationService` `0002_conversation_persistence`, `ChatController`,
+  `HistoryView`).
+- **Phase 3 — Six-Tier Memory & Local RAG:** ✅ **Implemented**
+  (`WorkingMemory`, `ShortTermMemory`, `ConversationMemory`, `LongTermMemoryStore`
+  with `pgvector` HNSW, `OllamaEmbeddingProvider`, `LocalDocumentIndexer`,
+  `MemoryView`). PDF/Office ingestion & RAG tool exposure deferred to Phase 10.
+- **Phase 4 — Autonomous Agents, Planner & Scheduler:** ⚠️ **Partially Implemented**
+  (`AgentManager`, `AgentRunStore` `0003_agent_runtime`, `TaskPlanner`,
+  `TaskScheduler`, built-in agents, `AgentsView`). `coding`/`productivity`
+  registration in `CoreEngine` and `ExecutionSandbox` tool-calling loop
+  deferred to Phase 9.
+- **Phase 5 — Voice & Audio Interaction:** ✅ **Implemented**
+  (`SoundDeviceAudioIO`, `EnergyVAD`, `FasterWhisperSTT`, `OpenWakeWordEngine`,
+  `PiperTTSEngine`, `VoiceService`, `VoiceController`, `OrbWidget`).
+- **Phase 6 — Vision, Local Biometrics & Gestures:** ✅ **Implemented**
+  (`OpenCVCameraIO`, `InsightFaceRecognizer`, `MediaPipeGestureEngine`,
+  `VisionService`, DPAPI `BiometricStore`, `VisionController`). Opt-in,
+  disabled by default.
+- **Phase 7 — Tools, Execution Sandbox & Security UI:** ⚠️ **Partially Implemented**
+  (`ToolRegistry`, `ExecutionSandbox`, `ApprovalService`, `AuditService`,
+  `SecurityController`, `SecurityView`, `ApprovalOverlay`, `telemetry`,
+  `clipboard`, `filesystem`, `system`). `filesystem`/`system` runtime
+  registration in `CoreEngine`, default Windows screenshot/OCR backend,
+  persisted `PermissionPolicy`, and 4-tier risk model deferred to Phase 9/11.
+- **Phase 8 — Settings, Windows Integration, Backups & Packaging:** ⚠️ **Partially Implemented**
+  (`SettingsView`, `GlobalHotkeyManager`, `TrayService`, `WindowsIntegration`,
+  `SingleInstanceLock`, `CrashRecoveryManager`, `DiagnosticsService`,
+  `backup_db.py`, `restore_db.py`, `packaging/build_windows.py --verify-only`).
+  Full PyInstaller `.exe` bundle and clean-machine Windows 11 smoke test
+  pending.
 
-## Phase 2 — Intelligence
+---
 
-Unified `intelligence.router`; real Ollama client (streaming, keep-alive) and Groq
-client (streaming, timeouts, backoff); provider health via real HTTP checks;
-model selection UI; consent gate for cloud; prompt templates; provider
-failover. **Exit:** streaming chat works locally and (consented) cloud in
-Workspace; privacy policy enforced and tested.
+## Next-Generation Computer Operator Roadmap (Phases 9–16)
 
-**Progress:**
-
-- [x] Stage 2.1 — provider contracts + typed streaming events.
-- [x] Stage 2.2 — real Ollama provider (`qwen3:8b`, mocked + live opt-in).
-- [x] Stage 2.3 — real Groq provider + DPAPI credential handling.
-- [x] Stage 2.4 — unified router, cloud consent, strict cloud payload
-  isolation, retry/health policy.
-- [x] Stage 2.5 — chat service + streaming orchestration (`StreamRouted`,
-  strict contiguous token sequencing, request-scoped cancellation with
-  partial preservation, assistant-state aggregation, concurrency limits,
-  kill-switch/close cleanup).
-- [x] Stage 2.6 — native Workspace chat UI (`ChatController`, streaming
-  bubbles, composer/stop, inline cloud-consent card, provider status,
-  in-memory conversation surviving window close/reopen, async Qt wiring
-  and deterministic shutdown).
-- [x] Stage 2.7 — integration and stabilization: Emergency Stop wiring,
-  status hydration/aggregation, HUD `F` and floating quick-command routing,
-  provider stream cleanup, deterministic shutdown cancellation, and
-  repository-wide lint.
-
-## Phase 3 — Memory
-
-Six-tier memory implementation; pgvector semantic + episodic stores with
-configurable-at-migration embedding dimensions; consolidation pass that
-*proposes* memories; Memory view with review/approve/pin/delete; dedup by
-similarity. **Exit:** assistant recalls approved facts across restarts; no
-message becomes permanent without promotion.
-
-## Phase 4 — Agents
-
-`base_agent`, `manager`, `planner`; builtin agents (chat, research, system,
-vision placeholders); concurrency limits; agent activity feed in HUD; audit
-of runs. **Exit:** multi-step task planned, executed, aggregated and visible.
-
-## Phase 5 — Voice
-
-Audio I/O (sounddevice), VAD; faster-whisper streaming STT; Piper TTS;
-OpenWakeWord wake phrase; orb audio reactivity; push-to-talk + wake mode.
-**Exit:** hands-free loop wake → speak → hear, with graceful fallbacks.
-
-## Phase 6 — Vision
-
-Camera service (OpenCV); InsightFace embeddings into DPAPI-protected local
-biometric store; user recognition → greeting + profile switching; MediaPipe
-gestures for mode toggles. **Exit:** recognized-user greeting; biometrics
-proven local-only.
-
-## Phase 7 — Tools, Automation & Enforcement
-
-Tool registry with typed schemas and validation; Windows automation tools;
-`security/sandbox` execution; permission UI (Workspace → Security); full
-approval flow with UI consent cards; DB-backed audit; kill-switch trip on
-repeated failures. **Exit:** assistant performs approved desktop actions;
-every action audited; deny-by-default verified.
-
-## Phase 8 — Polish & Packaging
-
-PyInstaller build, installer, hotkeys (global summon), performance tuning
-(startup < 3 s, first token < 500 ms local), documentation set, backup
-scheduling integration. **Exit:** clean-install on Windows 11 machine.
+- **Phase 9 — Release Completion, Tool-Calling Loop & Permission Model Hardening** *(Current Target)*
+  Complete Phase 8 `.exe` smoke test; wire `filesystem`/`system` tools and
+  `coding`/`productivity` agents into `CoreEngine`; connect `ChatService` and
+  `AgentManager` to `ExecutionSandbox`; upgrade to 4-tier risk model and
+  default-deny operator capabilities with persisted `PermissionPolicy`.
+- **Phase 10 — Safe Filesystem Operator (`src/jarvis/system/filesystem/`)**
+  Scoped editing/patching, reversible trash/staging, safe archive extraction
+  (Zip-Slip/symlink/TOCTOU defenses), and PDF/Office RAG ingestion.
+- **Phase 11 — Screen Awareness & Local VLM/OCR (`src/jarvis/system/computer/`)**
+  In-memory Windows screen capture (`screen:capture`, default-deny), local
+  OCR + Ollama VLM screen inspection, active window metadata, zero cloud leakage.
+- **Phase 12 — Windows Application & Desktop Automation (`src/jarvis/system/windows/` & `computer/`)**
+  Window management, Windows UI Automation (UIA) tree inspection/invoke
+  (`ui:automation`), and default-deny mouse/keyboard synthesis (`input:control`)
+  respecting UIPI/UAC boundaries.
+- **Phase 13 — Developer Operator Workflows (`src/jarvis/system/developer/`)**
+  Project analysis, allowlisted test/lint/build runners, and approval-gated
+  Git workflows.
+- **Phase 14 — Controlled Browser & External Integrations (`src/jarvis/system/browser/`)**
+  Isolated local browser automation (`browser:automation`, default-deny) with
+  domain allowlists and zero unapproved cloud leakage.
+- **Phase 15 — Multi-Step Operator Planning, Verification & Proactive Assistance**
+  Plan-act-verify-recover loops across `TaskPlanner` and `ExecutionSandbox`,
+  plus rule-based proactive Windows notifications.
+- **Phase 16 — Unified Cinematic Native Desktop Experience**
+  HUD live operator telemetry & action feed, Workspace operator inspector, and
+  Floating quick-operator bar.
