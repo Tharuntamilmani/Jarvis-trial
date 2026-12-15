@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -19,15 +20,54 @@ _TEST_DB_URL = os.environ.get(
 )
 
 
-def _docker_pg_runner(cmd: list[str], env: dict[str, str]) -> int:
-    """Run pg_dump/pg_restore via jarvis-db container if server version > host."""
-    del env
+def _assert_jarvis_test_target(cmd: list[str]) -> tuple[str, str]:
+    url = make_url(_TEST_DB_URL)
+    if url.database != "jarvis_test":
+        raise RuntimeError(f"Refusing non-test database: {url.database!r}")
     tool = cmd[0]
+    if tool == "pg_dump":
+        db_name = cmd[-1]
+    elif tool == "pg_restore":
+        db_name = cmd[cmd.index("--dbname") + 1]
+    else:
+        raise RuntimeError(f"Unsupported pg runner tool: {tool!r}")
+    if db_name != "jarvis_test":
+        raise RuntimeError(f"Refusing non-test database argument: {db_name!r}")
+    return tool, db_name
+
+
+def _docker_container_running(name: str = "jarvis-db") -> bool:
+    if shutil.which("docker") is None:
+        return False
+    proc = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
+def _docker_pg_runner(
+    cmd: list[str],
+    env: dict[str, str],
+    *,
+    use_docker: bool | None = None,
+) -> int:
+    """Run pg_dump/pg_restore via local jarvis-db container or host tools in CI."""
+    tool, db_name = _assert_jarvis_test_target(cmd)
+    docker_mode = (
+        _docker_container_running("jarvis-db") if use_docker is None else use_docker
+    )
+    if not docker_mode:
+        if shutil.which(tool) is None:
+            raise RuntimeError(f"Required PostgreSQL client tool not found: {tool}")
+        proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+        return int(proc.returncode)
+
     if tool == "pg_dump":
         file_idx = cmd.index("--file") + 1
         host_file = Path(cmd[file_idx])
-        db_name = cmd[-1]
-        assert db_name == "jarvis_test"
         proc = subprocess.run(
             [
                 "docker",
@@ -48,30 +88,26 @@ def _docker_pg_runner(cmd: list[str], env: dict[str, str]) -> int:
         host_file.write_bytes(proc.stdout)
         return 0
 
-    if tool == "pg_restore":
-        host_file = Path(cmd[-1])
-        db_name = cmd[cmd.index("--dbname") + 1]
-        assert db_name == "jarvis_test"
-        proc = subprocess.run(
-            [
-                "docker",
-                "exec",
-                "-i",
-                "jarvis-db",
-                "pg_restore",
-                "-U",
-                "jarvis",
-                "--clean",
-                "--if-exists",
-                "--dbname",
-                db_name,
-            ],
-            input=host_file.read_bytes(),
-            capture_output=True,
-            check=False,
-        )
-        return proc.returncode
-    return 1
+    host_file = Path(cmd[-1])
+    proc = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            "jarvis-db",
+            "pg_restore",
+            "-U",
+            "jarvis",
+            "--clean",
+            "--if-exists",
+            "--dbname",
+            db_name,
+        ],
+        input=host_file.read_bytes(),
+        capture_output=True,
+        check=False,
+    )
+    return int(proc.returncode)
 
 
 async def test_backup_and_restore_round_trip_jarvis_test_only(
@@ -102,3 +138,64 @@ async def test_backup_and_restore_round_trip_jarvis_test_only(
     assert restored["target_database"] == "jarvis_test"
     assert restored["restored"] is True
     assert await db_service.health_check() is True
+
+
+def test_docker_pg_runner_docker_mode_uses_jarvis_db_and_validates_db(
+    monkeypatch, tmp_path: Path
+) -> None:
+    recorded: list[list[str]] = []
+    out_file = tmp_path / "dump.bak"
+
+    def _fake_run(cmd: list[str], **_kwargs):
+        recorded.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"PGDMP_BYTES", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = _docker_pg_runner(
+        ["pg_dump", "--file", str(out_file), "jarvis_test"],
+        {"PGPASSWORD": "jarvis"},
+        use_docker=True,
+    )
+    assert rc == 0
+    assert out_file.read_bytes() == b"PGDMP_BYTES"
+    assert recorded[0][:4] == ["docker", "exec", "jarvis-db", "pg_dump"]
+
+    with pytest.raises(RuntimeError, match="non-test database"):
+        _docker_pg_runner(
+            ["pg_dump", "--file", str(out_file), "jarvis"],
+            {"PGPASSWORD": "jarvis"},
+            use_docker=True,
+        )
+
+
+def test_docker_pg_runner_host_mode_uses_pg_tools_and_validates_db(
+    monkeypatch, tmp_path: Path
+) -> None:
+    recorded: list[tuple[list[str], dict[str, str] | None]] = []
+    dump_file = tmp_path / "ci.bak"
+    dump_file.write_bytes(b"DATA")
+
+    monkeypatch.setattr(shutil, "which", lambda tool: f"/usr/bin/{tool}")
+
+    def _fake_run(cmd: list[str], **kwargs):
+        recorded.append((cmd, kwargs.get("env")))
+        assert "shell" not in kwargs or kwargs["shell"] is False
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = _docker_pg_runner(
+        ["pg_restore", "--dbname", "jarvis_test", str(dump_file)],
+        {"PGPASSWORD": "jarvis"},
+        use_docker=False,
+    )
+    assert rc == 0
+    assert recorded[0][0] == ["pg_restore", "--dbname", "jarvis_test", str(dump_file)]
+    assert recorded[0][1] == {"PGPASSWORD": "jarvis"}
+
+    monkeypatch.setattr(shutil, "which", lambda _tool: None)
+    with pytest.raises(RuntimeError, match="not found"):
+        _docker_pg_runner(
+            ["pg_dump", "--file", str(dump_file), "jarvis_test"],
+            {"PGPASSWORD": "jarvis"},
+            use_docker=False,
+        )

@@ -1,0 +1,170 @@
+name: JARVIS CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - 'phase/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-desktop-and-unit:
+    name: Windows Desktop, Lint, Unit, UI & Security
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      JARVIS_ENVIRONMENT: development
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4062ae1676910 # v5.6.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,telemetry]" ruff PyYAML mcp pytest-mock numpy
+
+      - name: Ruff lint check
+        run: python -m ruff check .
+
+      - name: Ruff format check (changed Python files)
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          $zeroSha = '0000000000000000000000000000000000000000'
+          $range = $null
+          if ($env:EVENT_NAME -eq 'pull_request' -and $env:BASE_REF) {
+            git fetch --no-tags --depth=0 origin $env:BASE_REF 2>$null
+            $range = "origin/$($env:BASE_REF)...HEAD"
+          } elseif ($env:EVENT_NAME -eq 'push' -and $env:PUSH_BEFORE -and $env:PUSH_BEFORE -ne $zeroSha) {
+            $range = "$($env:PUSH_BEFORE)..HEAD"
+          } elseif (git rev-parse --verify origin/main 2>$null) {
+            $headSha = git rev-parse HEAD
+            $mainSha = git rev-parse origin/main
+            if ($headSha -ne $mainSha) {
+              $range = 'origin/main...HEAD'
+            } elseif (git rev-parse --verify HEAD~1 2>$null) {
+              $range = 'HEAD~1..HEAD'
+            }
+          } elseif (git rev-parse --verify HEAD~1 2>$null) {
+            $range = 'HEAD~1..HEAD'
+          }
+
+          if (-not $range) {
+            Write-Host 'No comparison base available (initial commit); skipping incremental format check.'
+            exit 0
+          }
+
+          Write-Host "Checking Ruff formatting for changed Python files in range: $range"
+          $changed = @(git diff --name-only --diff-filter=ACMRTUXB $range)
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "git diff failed for range $range"
+            exit $LASTEXITCODE
+          }
+          $pyFiles = @($changed | Where-Object { $_ -like '*.py' -and (Test-Path $_) })
+          if ($pyFiles.Count -eq 0) {
+            Write-Host 'No changed Python files to format-check.'
+            exit 0
+          }
+          Write-Host "Changed Python files ($($pyFiles.Count)):"
+          $pyFiles | ForEach-Object { Write-Host "  - $_" }
+          python -m ruff format --check $pyFiles
+          exit $LASTEXITCODE
+
+      - name: Run unit, UI, and security suites
+        run: python -m pytest tests/unit tests/ui tests/security -q --tb=short
+
+      - name: Run live Windows Win32 context integration tests
+        shell: pwsh
+        run: |
+          if (Test-Path 'tests/integration/test_windows_context_live.py') {
+            python -m pytest tests/integration/test_windows_context_live.py -v --tb=short
+          } else {
+            Write-Host 'Phase 2 integration test tests/integration/test_windows_context_live.py is not yet present on this branch.'
+          }
+
+  postgres-integration:
+    name: PostgreSQL 16 + pgvector Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: jarvis
+          POSTGRES_PASSWORD: jarvis
+          POSTGRES_DB: jarvis_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U jarvis -d jarvis_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      JARVIS_TEST_DATABASE_URL: postgresql+asyncpg://jarvis:jarvis@localhost:5433/jarvis_test
+      PGPASSWORD: jarvis
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4062ae1676910 # v5.6.0
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+
+      - name: Install PostgreSQL client and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,telemetry]" PyYAML mcp pytest-mock numpy
+
+      - name: Verify PostgreSQL 16, jarvis_test identity, pgvector, and Alembic migrations
+        run: |
+          pg_isready -h localhost -p 5433 -U jarvis -d jarvis_test
+          DB_NAME=$(psql -h localhost -p 5433 -U jarvis -d jarvis_test -tAc "SELECT current_database();")
+          if [ "$DB_NAME" != "jarvis_test" ]; then
+            echo "Unexpected database: $DB_NAME"
+            exit 1
+          fi
+          psql -h localhost -p 5433 -U jarvis -d jarvis_test -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          EXT=$(psql -h localhost -p 5433 -U jarvis -d jarvis_test -tAc "SELECT extname FROM pg_extension WHERE extname = 'vector';")
+          if [ "$EXT" != "vector" ]; then
+            echo "pgvector extension missing"
+            exit 1
+          fi
+          python -c "from alembic import command; from tests.integration.conftest import alembic_config, test_database_url; command.upgrade(alembic_config(test_database_url()), 'head')"
+          VER=$(psql -h localhost -p 5433 -U jarvis -d jarvis_test -tAc "SELECT version_num FROM alembic_version;")
+          echo "Alembic version: $VER"
+          test -n "$VER"
+
+      - name: Run PostgreSQL integration tests
+        run: python -m pytest tests/integration --ignore=tests/integration/test_windows_context_live.py -v --tb=short

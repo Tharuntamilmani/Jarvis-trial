@@ -30,3 +30,37 @@ htmlcov/
 
 # Packaging
 *.spec.bak
+
+# Additional environment & certificate protections
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+
+# Local databases & dumps (excluding migration .sql files)
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+
+# Local AI model weights & model directories
+models/
+*.gguf
+*.onnx
+*.pt
+*.safetensors
+
+# Runtime recordings, captures & screenshots (directory-scoped)
+recordings/
+captures/
+screenshots/
+
+# Temporary, scratch & packaging artifacts
+tmp/
+scratch/
+*.exe
+*.msi
+.coverage.*
