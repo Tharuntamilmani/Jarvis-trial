@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 from sqlalchemy.engine import make_url
@@ -48,6 +49,28 @@ def _docker_container_running(name: str = "jarvis-db") -> bool:
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
+def _emit_sanitized_pg_output(
+    tool: str, proc: subprocess.CompletedProcess[bytes], env: dict[str, str]
+) -> None:
+    """Write sanitized stdout/stderr on non-zero pg_dump/pg_restore exit."""
+    secret = env.get("PGPASSWORD", "")
+
+    def _scrub(raw: bytes | str | None) -> str:
+        if not raw:
+            return ""
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        if secret:
+            text = text.replace(secret, "***")
+        return text.strip()
+
+    out = _scrub(proc.stdout)
+    err = _scrub(proc.stderr)
+    if out:
+        print(f"[{tool} stdout]\n{out}", file=sys.stderr)
+    if err:
+        print(f"[{tool} stderr]\n{err}", file=sys.stderr)
+
+
 def _docker_pg_runner(
     cmd: list[str],
     env: dict[str, str],
@@ -63,6 +86,8 @@ def _docker_pg_runner(
         if shutil.which(tool) is None:
             raise RuntimeError(f"Required PostgreSQL client tool not found: {tool}")
         proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+        if proc.returncode != 0:
+            _emit_sanitized_pg_output(tool, proc, env)
         return int(proc.returncode)
 
     if tool == "pg_dump":
@@ -84,6 +109,7 @@ def _docker_pg_runner(
             check=False,
         )
         if proc.returncode != 0:
+            _emit_sanitized_pg_output(tool, proc, env)
             return proc.returncode
         host_file.write_bytes(proc.stdout)
         return 0
@@ -107,6 +133,8 @@ def _docker_pg_runner(
         capture_output=True,
         check=False,
     )
+    if proc.returncode != 0:
+        _emit_sanitized_pg_output(tool, proc, env)
     return int(proc.returncode)
 
 
