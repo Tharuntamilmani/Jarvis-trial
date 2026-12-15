@@ -14,6 +14,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 from pathlib import Path
+import sys
+from typing import Any
 
 from jarvis.config import Settings
 from jarvis.core.exceptions import CredentialStoreError
@@ -92,38 +94,50 @@ class CredentialStore:
 # -- DPAPI wrappers ------------------------------------------------------------
 
 # Explicit signatures: without them ctypes mis-converts the variadic-style
-# call and CryptProtectData silently fails.
-_crypt32 = ctypes.windll.crypt32
-_kernel32 = ctypes.windll.kernel32
+# call and CryptProtectData silently fails. Bind only on Windows so importing
+# ``jarvis.security`` on headless Linux CI does not fail on ``ctypes.windll``.
+_crypt32: Any = None
+_kernel32: Any = None
 
 _PCRYPT_BLOB = ctypes.POINTER(_DATA_BLOB)
 
-_crypt32.CryptProtectData.restype = ctypes.c_int
-_crypt32.CryptProtectData.argtypes = [
-    _PCRYPT_BLOB,       # pDataIn
-    wt.LPCWSTR,         # szDataDescr
-    _PCRYPT_BLOB,       # pOptionalEntropy
-    wt.DWORD,           # pvReserved
-    ctypes.c_void_p,    # pPromptStruct
-    wt.DWORD,           # dwFlags
-    _PCRYPT_BLOB,       # pDataOut
-]
-_crypt32.CryptUnprotectData.restype = ctypes.c_int
-_crypt32.CryptUnprotectData.argtypes = [
-    _PCRYPT_BLOB,       # pDataIn
-    ctypes.POINTER(wt.LPCWSTR),  # ppszDataDescr
-    _PCRYPT_BLOB,       # pOptionalEntropy
-    wt.DWORD,           # pvReserved
-    ctypes.c_void_p,    # pPromptStruct
-    wt.DWORD,           # dwFlags
-    _PCRYPT_BLOB,       # pDataOut
-]
+if sys.platform == "win32":
+    _crypt32 = ctypes.windll.crypt32
+    _kernel32 = ctypes.windll.kernel32
+
+    _crypt32.CryptProtectData.restype = ctypes.c_int
+    _crypt32.CryptProtectData.argtypes = [
+        _PCRYPT_BLOB,  # pDataIn
+        wt.LPCWSTR,  # szDataDescr
+        _PCRYPT_BLOB,  # pOptionalEntropy
+        wt.DWORD,  # pvReserved
+        ctypes.c_void_p,  # pPromptStruct
+        wt.DWORD,  # dwFlags
+        _PCRYPT_BLOB,  # pDataOut
+    ]
+    _crypt32.CryptUnprotectData.restype = ctypes.c_int
+    _crypt32.CryptUnprotectData.argtypes = [
+        _PCRYPT_BLOB,  # pDataIn
+        ctypes.POINTER(wt.LPCWSTR),  # ppszDataDescr
+        _PCRYPT_BLOB,  # pOptionalEntropy
+        wt.DWORD,  # pvReserved
+        ctypes.c_void_p,  # pPromptStruct
+        wt.DWORD,  # dwFlags
+        _PCRYPT_BLOB,  # pDataOut
+    ]
+
+
+def _require_dpapi() -> tuple[Any, Any]:
+    if sys.platform != "win32" or _crypt32 is None or _kernel32 is None:
+        raise CredentialStoreError("Windows DPAPI is unavailable on this platform")
+    return _crypt32, _kernel32
 
 
 def _dpapi_protect(data: bytes) -> bytes:
+    crypt32, kernel32 = _require_dpapi()
     out = _DATA_BLOB()
     in_blob = _blob_from_bytes(data)
-    ok = _crypt32.CryptProtectData(
+    ok = crypt32.CryptProtectData(
         ctypes.byref(in_blob),
         None,  # description
         None,  # entropy
@@ -137,13 +151,14 @@ def _dpapi_protect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(out.pbData, out.cbData)
     finally:
-        _kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
 
 
 def _dpapi_unprotect(data: bytes) -> bytes:
+    crypt32, kernel32 = _require_dpapi()
     out = _DATA_BLOB()
     in_blob = _blob_from_bytes(data)
-    ok = _crypt32.CryptUnprotectData(
+    ok = crypt32.CryptUnprotectData(
         ctypes.byref(in_blob),
         None,
         None,
@@ -157,8 +172,7 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(out.pbData, out.cbData)
     finally:
-        _kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
 
 
 __all__ = ["CredentialStore"]
-
