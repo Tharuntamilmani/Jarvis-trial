@@ -42,7 +42,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,telemetry]" ruff PyYAML mcp pytest-mock numpy
+          python -m pip install -e ".[dev,telemetry]" ruff==0.11.12 PyYAML mcp pytest-mock numpy
 
       - name: Ruff lint check
         run: python -m ruff check .
@@ -167,4 +167,4 @@ jobs:
           test -n "$VER"
 
       - name: Run PostgreSQL integration tests
-        run: python -m pytest tests/integration --ignore=tests/integration/test_windows_context_live.py -v --tb=short
+        run: python -m pytest -p no:qt tests/integration --ignore=tests/integration/test_windows_context_live.py -v --tb=short
