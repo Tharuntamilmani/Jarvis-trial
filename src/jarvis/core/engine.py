@@ -152,12 +152,27 @@ class CoreEngine:
         async def _build_chat_service():
             router = await self.registry.get("router")
             kill_switch = await self.registry.get("kill_switch")
+            orchestrator = None
+            if not self.safe_mode:
+                from jarvis.intelligence.tool_orchestrator import ToolOrchestrator
+
+                tool_reg = await self.registry.get("tools")
+                sandbox = await self.registry.get("sandbox")
+                orchestrator = ToolOrchestrator(
+                    settings=settings,
+                    router=router,
+                    registry=tool_reg,
+                    sandbox=sandbox,
+                    lifecycle=self.lifecycle,
+                    kill_switch=kill_switch,
+                )
             return ChatService(
                 settings,
                 self.bus,
                 router,
                 lifecycle=self.lifecycle,
                 kill_switch=kill_switch,
+                orchestrator=orchestrator,
             )
 
         self.registry.register(
@@ -231,16 +246,63 @@ class CoreEngine:
             VoiceService,
         )
 
+        # Phase 7.1-7.3 / 9.2: typed ToolRegistry and centralized ExecutionSandbox
+        # registered before agents so tools are ready prior to agent execution.
+        from jarvis.security.sandbox import ExecutionSandbox
+        from jarvis.tools import (
+            FilesystemConfig,
+            SystemToolsConfig,
+            ToolRegistry,
+            register_clipboard_tools,
+            register_filesystem_tools,
+            register_system_tools,
+            register_telemetry_tools,
+        )
+
+        def _build_tools():
+            reg = ToolRegistry()
+            register_telemetry_tools(reg)
+            register_clipboard_tools(reg)
+            register_filesystem_tools(
+                reg,
+                FilesystemConfig(allowed_roots=settings.filesystem_allowed_roots),
+            )
+            register_system_tools(reg, SystemToolsConfig())
+            return reg
+
+        self.registry.register("tools", _build_tools)
+
+        async def _build_sandbox():
+            reg = await self.registry.get("tools")
+            policy = await self.registry.get("permissions")
+            allowlist = await self.registry.get("allowlist")
+            approval = await self.registry.get("approval")
+            audit = await self.registry.get("audit")
+            return ExecutionSandbox(
+                registry=reg,
+                policy=policy,
+                allowlist=allowlist,
+                approval=approval,
+                audit=audit,
+                lifecycle=self.lifecycle,
+            )
+
+        self.registry.register("sandbox", _build_sandbox)
+
         agent_registry = AgentRegistry()
         self.registry.register("agent_registry", lambda: agent_registry)
 
         async def _build_agents():
             from jarvis.agents.builtin import (
                 ChatAgent,
+                CodingAgent,
+                ProductivityAgent,
                 ResearchAgent,
                 SystemAgent,
             )
 
+            await self.registry.get("tools")
+            await self.registry.get("sandbox")
             database = await self.registry.get("database")
             reg = await self.registry.get("agent_registry")
             if not reg.has("system"):
@@ -251,6 +313,15 @@ class CoreEngine:
             if not reg.has("research"):
                 mem_svc = await self.registry.get("memory")
                 reg.register(ResearchAgent(mem_svc))
+            if not reg.has("coding"):
+                workspace_root = (
+                    settings.filesystem_allowed_roots[0]
+                    if settings.filesystem_allowed_roots
+                    else None
+                )
+                reg.register(CodingAgent(workspace_root=workspace_root))
+            if not reg.has("productivity"):
+                reg.register(ProductivityAgent())
             return AgentManager.from_database(
                 database,
                 self.bus,
@@ -267,12 +338,18 @@ class CoreEngine:
         async def _build_scheduler():
             database = await self.registry.get("database")
             mgr = await self.registry.get("agents")
+            reg = await self.registry.get("agent_registry")
             sched = TaskScheduler(
                 mgr,
                 ScheduledJobStore(database),
                 lifecycle=self.lifecycle,
             )
             await sched.load()
+            if reg.has("productivity"):
+                prod = reg.get("productivity")
+                set_sched = getattr(prod, "set_scheduler", None)
+                if callable(set_sched):
+                    set_sched(sched)
             return sched
 
         self.registry.register(
@@ -320,39 +397,6 @@ class CoreEngine:
             _build_vision,
             cleanup=lambda svc: svc.close(),
         )
-
-        # Phase 7.1-7.3: typed ToolRegistry and centralized ExecutionSandbox.
-        from jarvis.security.sandbox import ExecutionSandbox
-        from jarvis.tools import (
-            ToolRegistry,
-            register_clipboard_tools,
-            register_telemetry_tools,
-        )
-
-        def _build_tools():
-            reg = ToolRegistry()
-            register_telemetry_tools(reg)
-            register_clipboard_tools(reg)
-            return reg
-
-        self.registry.register("tools", _build_tools)
-
-        async def _build_sandbox():
-            reg = await self.registry.get("tools")
-            policy = await self.registry.get("permissions")
-            allowlist = await self.registry.get("allowlist")
-            approval = await self.registry.get("approval")
-            audit = await self.registry.get("audit")
-            return ExecutionSandbox(
-                registry=reg,
-                policy=policy,
-                allowlist=allowlist,
-                approval=approval,
-                audit=audit,
-                lifecycle=self.lifecycle,
-            )
-
-        self.registry.register("sandbox", _build_sandbox)
 
     async def _database_health(self) -> bool:
         db: DatabaseService | None = self.registry.try_get("database")

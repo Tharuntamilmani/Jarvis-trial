@@ -184,6 +184,14 @@ class ExecutionSandbox:
         started_at = time.perf_counter()
         try:
             async with self._semaphore:
+                if self._lifecycle is not None and self._lifecycle.kill_switch_active:
+                    await self._audit.record_async(
+                        call.tool_id,
+                        tool=call.tool_id,
+                        result="denied_kill_switch",
+                        detail=base_detail,
+                    )
+                    raise KillSwitchActiveError("emergency stop is engaged")
                 raw_output = await asyncio.wait_for(
                     handler(dict(call.arguments), ctx),
                     timeout=spec.timeout_seconds,

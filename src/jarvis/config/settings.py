@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     # Security
     approval_timeout_seconds: float = Field(default=30.0, gt=0)
     audit_log_name: str = "audit.log"
+    filesystem_allowed_roots: tuple[Path, ...] = ()
 
     # Routing (Stage 2.4) — local-first, bounded retries, consent timeout
     routing_max_retries: int = Field(default=2, ge=0, le=5)
@@ -96,6 +97,17 @@ class Settings(BaseSettings):
     chat_max_concurrent_generations: int = Field(default=1, ge=1, le=16)
     chat_concurrency_policy: Literal["reject", "queue"] = "reject"
     chat_completed_cache_size: int = Field(default=64, ge=1, le=1024)
+
+    # Bounded local tool orchestration (Phase 9.3)
+    tool_loop_max_rounds: int = Field(default=4, ge=1, le=12)
+    tool_loop_max_calls_per_turn: int = Field(default=6, ge=1, le=20)
+    tool_loop_max_duration_seconds: float = Field(default=60.0, gt=0, le=300.0)
+    tool_loop_max_single_output_bytes: int = Field(default=16_384, ge=256, le=262_144)
+    tool_loop_max_cumulative_output_bytes: int = Field(default=32_768, ge=512, le=524_288)
+    tool_loop_max_argument_bytes: int = Field(default=8_192, ge=128, le=65_536)
+    tool_loop_max_model_retries: int = Field(default=1, ge=0, le=3)
+    tool_loop_max_consecutive_failures: int = Field(default=2, ge=1, le=5)
+    tool_loop_max_response_bytes: int = Field(default=32_768, ge=512, le=262_144)
 
     # UI
     hotkey_quit: str = "Ctrl+Alt+Q"

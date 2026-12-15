@@ -2,8 +2,9 @@
 
 ## 1. PROJECT VISION
 
-Build JARVIS, a modular, multimodal, personal AI assistant
-for Windows 11.
+Build JARVIS, a local-first, intelligent Windows 11 AI computer operator
+with natural conversation, contextual memory, visual awareness, and
+controlled system autonomy.
 
 Jarvis must be a native desktop application.
 
@@ -92,63 +93,81 @@ Install dependencies progressively.
 
 Separate modules into:
 
-- Core engine
-- Intelligence
-- Memory
-- Agents
-- Perception
-- Voice
-- Vision
-- Tools
-- Execution
-- Integrations
-- Database
-- Desktop interface
+- Core engine (`src/jarvis/core/`)
+- Configuration (`src/jarvis/config/`)
+- Intelligence (`src/jarvis/intelligence/`)
+- Conversations (`src/jarvis/conversations/`)
+- Memory (`src/jarvis/memory/`)
+- Agents (`src/jarvis/agents/`)
+- Voice (`src/jarvis/voice/`)
+- Vision (`src/jarvis/vision/`)
+- Tools (`src/jarvis/tools/`)
+- System operator (`src/jarvis/system/`: `filesystem/`, `computer/`, `windows/`, `developer/`, `browser/` — planned Phases 10–14)
+- Security (`src/jarvis/security/`)
+- Monitoring & diagnostics (`src/jarvis/monitoring/`)
+- Database (`src/jarvis/database/`)
+- Desktop interface (`src/jarvis/desktop/`)
 
-The core engine must not depend on PySide6.
+Backend modules (everything outside `src/jarvis/desktop/`) must NEVER import PySide6.
 
 The desktop interface must communicate with
 core services through defined interfaces and events.
+
+All consequential system operator actions must flow through the single
+centralized execution pipeline (`ToolRegistry` → `ExecutionSandbox` →
+`PermissionPolicy` → `CommandAllowlist` → `ApprovalService` →
+`AuditService` → `KillSwitchService`). Never introduce duplicate
+authorization, audit, or execution systems.
 
 ## 6. AI INTELLIGENCE
 
 - Ollama is the primary local LLM provider.
 - Groq is the cloud fallback provider.
-- Implement a unified model interface.
-- Support model selection.
-- Support streaming responses.
+- Implement a unified model interface (`LLMRouter`).
+- Support model selection and streaming responses.
 - Handle provider timeouts and failures.
-- Never silently send private conversation data
-  to a cloud provider without appropriate consent.
+- Groq receives ONLY `JARVIS_SYSTEM_PROMPT` and the current user message
+  (2 messages total). Never transmit screen captures, private documents,
+  file contents, RAG chunks, tool outputs, biometrics, or hidden context
+  to Groq.
+- Cloud fallback requires per-request, SHA-256 fingerprint-bound,
+  expiring user consent.
 
 ## 7. MEMORY
 
 Use PostgreSQL and pgvector.
 
 Support:
+- Working memory
 - Short-term memory
-- Long-term memory
+- Long-term semantic memory
+- Episodic memory
 - Conversation history
 - Semantic retrieval
 - User preferences
+- Opt-in local document RAG (local-only, never sent to cloud)
 
 ## 8. SECURITY
 
-- Never hardcode API keys.
-- Use environment variables.
-- Protect sensitive user information.
-- Require approval for sensitive computer actions.
-- Never execute arbitrary generated shell commands.
-- Keep audit logs for execution actions.
-- Validate all tool inputs.
+- Never hardcode API keys; use Win32 DPAPI (`CredentialStore`) and environment variables for non-secret config.
+- Protect sensitive user information; no raw camera, audio, screen, or biometric persistence by default.
+- Require fingerprint-bound, expiring explicit approval (`ApprovalService`) for consequential computer actions.
+- Default-deny for dangerous and operator capabilities (`screen:capture`, `ui:automation`, `input:control`, `browser:automation`).
+- Never execute arbitrary generated shell commands or unrestricted generated Python.
+- Keep append-only audit logs (`AuditService`: PostgreSQL `audit_log` + JSONL) for execution actions.
+- Support kill-switch (`KillSwitchService`) cancellation across every execution subsystem.
+- Validate all tool inputs against typed `ToolSpec` schemas.
+- Respect Windows UIPI and UAC boundaries; never silently elevate to administrator.
+- Archive extraction and bulk filesystem operations must defend against path traversal (Zip-Slip), symlink/junction entries, and TOCTOU races.
+- Never execute permanent deletion or uncontrolled mouse/keyboard automation without explicit approval.
 
 ## 9. DEVELOPMENT RULES
 
 - Analyze before implementation.
-- Implement one phase at a time.
+- Implement one phase at a time per `JARVIS-development-plan`.
 - Use modular, maintainable code.
 - Add Python type hints.
-- Write unit and integration tests.
+- Write unit and integration tests (use isolated `jarvis_test` DB, never `jarvis` dev DB).
 - Avoid unnecessary dependencies.
 - Never rewrite working modules unnecessarily.
 - Do not delete files without approval.
@@ -157,23 +176,12 @@ Support:
 
 ## 10. CURRENT DEVELOPMENT PHASE
 
-Phase 1: Native desktop foundation.
+Phases 1–8 (`1.0.0` foundation) are implemented in code, with:
+- Phases 1, 2, 3, 5, 6: Implemented and verified.
+- Phase 4 (Agents): Orchestration/Planner/Scheduler implemented; tool-calling action loop pending Phase 9.
+- Phase 7 (Tools & Security): `ExecutionSandbox`, `ToolRegistry`, `ApprovalService`, `AuditService`, `SecurityView`, `telemetry`, and `clipboard` wired; `filesystem`/`system` runtime registration and 4-tier permission hardening pending Phase 9.
+- Phase 8 (Release & Packaging): Code and `--verify-only` complete; PyInstaller `.exe` bundle and clean-machine Windows 11 smoke test pending.
 
-Build:
-- Application entry point
-- Core application lifecycle
-- Configuration
-- Logging
-- Event bus
-- Service registry
-- PostgreSQL connection
-- Native PySide6 application shell
-- HUD mode
-- Workspace mode
-- Floating mode
-- Mode switching
-- Basic service status indicators
-- Automated tests
+**Current Target:** Complete Phase 8 release verification and execute **Phase 9** (Release Completion, Tool-Calling Loop & Permission Model Hardening) per `JARVIS-development-plan`.
 
-Do not implement advanced voice,
-vision, agents or computer automation yet.
+Do not begin implementing Phase 10+ operator modules until Phase 9 passes its verification gate.

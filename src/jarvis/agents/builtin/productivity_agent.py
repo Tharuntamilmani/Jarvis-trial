@@ -21,6 +21,10 @@ class ProductivityAgent(BaseAgent):
     def __init__(self, scheduler: TaskScheduler | None = None) -> None:
         self._scheduler = scheduler
 
+    def set_scheduler(self, scheduler: TaskScheduler | None) -> None:
+        """Attach the live TaskScheduler after engine assembly."""
+        self._scheduler = scheduler
+
     async def run(self, context: AgentContext) -> AgentResult:
         del context
         if self._scheduler is None:

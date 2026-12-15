@@ -1,110 +1,204 @@
-1. Non-Negotiable Engineering Rules
-1.1 Platform & Architecture
-Native Windows 11 desktop application using PySide6 only (no HTML, WebView, FastAPI, Flask, Electron, or browser UI).
-Strict Core/UI separation: core, intelligence, conversations, memory, agents, voice, vision, tools, security, and database must never import PySide6.
-UI communicates with Core exclusively through defined controllers, services, and typed EventBus events.
-Preserve existing working modules; inspect before editing; no unnecessary rewrites.
-1.2 Privacy & Cloud Restrictions
-Local-first by default: Ollama is the primary local provider; Groq is an explicitly consented cloud fallback.
-Groq receives ONLY: JARVIS_SYSTEM_PROMPT + the current user message (2 messages). No conversation history, memories, RAG chunks, tool outputs, biometrics, or hidden context.
-SHA-256 fingerprint-bound, per-request consent: bound to exact provider, model, and canonical payload; verified immediately before dispatch; expires and never carries over across retries.
-1.3 Security
-Fail-closed architecture; default-deny for dangerous capabilities; explicit approval before consequential actions.
-Pre-execution permission checks + CommandAllowlist.
-Append-only audit_log with database-level UPDATE/DELETE protection.
-Windows DPAPI for secrets and biometric embeddings (no plaintext secrets in config, logs, DB, or diagnostic exports).
-1.4 Implementation Discipline
-One stage at a time; never advance until the current stage passes its verification gate.
-Never weaken security/privacy contracts or test assertions.
-Never modify the jarvis development database during testing; use isolated jarvis_test only.
-2. Stage Overview & Dependency Graph
-Stage 2.8 Gate B (Conversation Management, Retry & Model UI)
+# JARVIS — Authoritative Development Plan & Roadmap
+
+## 1. Product Vision
+
+**JARVIS: A local-first, intelligent Windows 11 computer operator with natural conversation, contextual memory, visual awareness, and controlled system autonomy.**
+
+Target capabilities across the full lifecycle:
+1. Natural conversation and voice interaction.
+2. Persistent, permission-controlled memory.
+3. Screen and application awareness.
+4. File discovery, search, reading, editing, and organization.
+5. Windows application and desktop automation.
+6. System monitoring and supported system control.
+7. Developer workflows, project analysis, testing, and Git operations.
+8. Intelligent agents and multi-step workflows.
+9. Proactive assistance and notifications.
+10. Browser and external integrations.
+11. Unified cinematic native desktop experience.
+
+---
+
+## 2. Non-Negotiable Engineering Rules
+
+### 2.1 Platform & Architecture
+- Native Windows 11 desktop application using **PySide6** only (no HTML, WebView, FastAPI, Flask, Electron, or browser UI).
+- Strict Core/UI separation: `core`, `intelligence`, `conversations`, `memory`, `agents`, `voice`, `vision`, `tools`, `system`, `security`, and `database` must never import `PySide6`.
+- UI communicates with Core exclusively through defined controllers, services, and typed `EventBus` events.
+- All consequential operations must flow through the centralized `ToolRegistry` → `ExecutionSandbox` → `PermissionPolicy` → `CommandAllowlist` → `ApprovalService` → `AuditService` → `KillSwitchService` pipeline.
+- Preserve existing working modules; inspect before editing; no unnecessary rewrites.
+
+### 2.2 Privacy & Cloud Restrictions
+- **Local-first by default:** Ollama (`qwen3:8b`) is the primary local provider; Groq is an explicitly consented cloud fallback.
+- **Strict 2-message cloud payload:** Groq receives ONLY `JARVIS_SYSTEM_PROMPT` + the current user message (`2` messages total). Never transmit conversation history, memories, RAG chunks, screen captures, file contents, tool outputs, biometrics, or hidden context to Groq.
+- **SHA-256 fingerprint-bound, per-request consent:** bound to exact provider, model, and canonical payload; verified immediately before dispatch; expires and never carries over across retries.
+
+### 2.3 Security & OS Boundaries
+- Fail-closed architecture; default-deny for dangerous and operator capabilities (`screen:capture`, `ui:automation`, `input:control`, `browser:automation`).
+- Fingerprint-bound, single-use, expiring `ApprovalGrant` before consequential actions.
+- Append-only `audit_log` (PostgreSQL + JSONL) with database-level `UPDATE`/`DELETE` protection and sensitive-field redaction.
+- Kill-switch support for every execution subsystem.
+- No arbitrary shell execution or unrestricted generated Python.
+- No silent administrator elevation; Windows UIPI and UAC boundaries must be respected.
+- No uncontrolled mouse or keyboard automation; no permanent deletion without explicit approval.
+- No raw camera, audio, screen, or biometric persistence by default; Win32 DPAPI for secrets and biometric embeddings.
+- Archive extraction and bulk filesystem operations must defend against path traversal (Zip-Slip), symlink/junction entries, and TOCTOU races.
+
+### 2.4 Implementation Discipline
+- One phase at a time; never advance until the current phase passes its verification gate.
+- Never weaken security/privacy contracts or test assertions.
+- Never modify the `jarvis` development database during testing; use isolated `jarvis_test` only.
+
+---
+
+## 3. Verified Implementation Status (Phases 1–8 Foundation)
+
+Audit of actual code in `src/jarvis/` as of `1.0.0`:
+
+| Phase | Title | Verified Status | Implemented Modules & Evidence | Known Gaps / Deferred Items |
+|---|---|---|---|---|
+| **1** | Native Desktop Foundation | **Implemented** | `main.py`, `core/`, `config/`, `database/` (`0001_baseline`), `security/` primitives, `desktop/` (HUD, Workspace, Floating, Tray) | None |
+| **2** | Intelligence & Durable Conversations (Stages 2.1–2.8) | **Implemented** | `intelligence/` (`LLMRouter`, Ollama, Groq, `ConsentManager`, `CloudPayload`, `ChatService`), `conversations/` (`0002_conversation_persistence`), `ChatController`, `HistoryView` | None |
+| **3** | Six-Tier Memory & Local RAG | **Implemented** | `memory/` (6 tiers, `pgvector` HNSW, `OllamaEmbeddingProvider`, `LocalDocumentIndexer`), `MemoryView` | PDF/Office ingestion & exposing RAG as a registered tool deferred to Phase 10 |
+| **4** | Autonomous Agents, Planner & Scheduler | **Partially Implemented** | `agents/` (`AgentManager`, `AgentRunStore`, `0003_agent_runtime`, `TaskPlanner`, `TaskScheduler`, `ChatAgent`, `ResearchAgent`, `SystemAgent`, `CodingAgent`, `ProductivityAgent`), `AgentsView` | `coding`/`productivity` not registered in `CoreEngine`; `AgentManager`/`ChatService` not yet wired to `ExecutionSandbox` tool-calling loop (Phase 9) |
+| **5** | Voice & Audio Interaction | **Implemented** | `voice/` (`SoundDeviceAudioIO`, `EnergyVAD`, `FasterWhisperSTT`, `OpenWakeWordEngine`, `PiperTTSEngine`, `VoiceService`), `VoiceController`, `OrbWidget` | Hardware tests require optional audio deps |
+| **6** | Vision, Local Biometrics & Gestures | **Implemented** | `vision/` (`OpenCVCameraIO`, `InsightFaceRecognizer`, `MediaPipeGestureEngine`, `VisionService`), `security/biometrics.py` (DPAPI), `VisionController` | Opt-in, disabled by default |
+| **7** | Tools, Execution Sandbox & Security UI | **Partially Implemented** | `ToolRegistry`, `ExecutionSandbox`, `ApprovalService`, `AuditService`, `SecurityController`, `SecurityView`, `ApprovalOverlay`, `tools/telemetry.py`, `tools/clipboard.py`, `tools/filesystem.py`, `tools/system.py` | `filesystem` & `system` tools not wired into `CoreEngine._build_tools()`; `sys.screenshot_ocr` lacks default Windows backend; `PermissionPolicy` is in-memory only; 3-tier risk model lacks reversible distinction (Phase 9) |
+| **8** | Settings, Windows Integration, Backups & Packaging | **Partially Implemented** | `SettingsView`, `GlobalHotkeyManager`, `TrayService`, `WindowsIntegration`, `SingleInstanceLock`, `CrashRecoveryManager`, `DiagnosticsService`, `scripts/backup_db.py`, `restore_db.py`, `packaging/jarvis.spec`, `build_windows.py --verify-only` | Full PyInstaller `.exe` bundle (`dist/JARVIS/JARVIS.exe`) and clean-machine Windows 11 smoke test pending (`PyInstaller` not installed in dev env) |
+
+---
+
+## 4. Phase Numbering Reconciliation (Phases 10–22 → Phases 9–16)
+
+External next-generation proposals numbered Phases 10–22 left a gap at Phase 9 and overlapped with Phase 4/7/8 completion work. The authoritative roadmap below unifies everything into a single sequential **Phases 1–16** progression with zero gaps or duplicate numbers:
+
+| Proposed Phase(s) | Authoritative Phase | Rationale |
+|---|---|---|
+| Phase 8 pending + tool-loop/permission gaps | **Phase 9** | Closes Phase 4/7/8 gaps before adding new OS operator capabilities |
+| Proposed 10–11 (Filesystem & Document Operator) | **Phase 10** | Consolidates `src/jarvis/system/filesystem/` + PDF/RAG ingestion |
+| Proposed 12–13 (Screen Perception & Local VLM/OCR) | **Phase 11** | Read-only screen capture + local OCR/VLM (`src/jarvis/system/computer/`) |
+| Proposed 14–16 (Windows UIA & Input Automation) | **Phase 12** | UI Automation + window control + default-deny input (`src/jarvis/system/windows/` & `computer/`) |
+| Proposed 17–18 (Developer & Git Operator) | **Phase 13** | Project analysis, allowlisted test runner, Git workflows (`src/jarvis/system/developer/`) |
+| Proposed 19 (Browser & External Integrations) | **Phase 14** | Controlled browser automation (`src/jarvis/system/browser/`) |
+| Proposed 20–21 (Plan-Act-Verify & Proactive Assistance) | **Phase 15** | End-to-end operator planning, verification, and proactive notifications |
+| Proposed 22 (Cinematic Unified Desktop Experience) | **Phase 16** | HUD/Workspace/Floating operator UX polish |
+
+---
+
+## 5. Dependency Graph (Phases 8 → 16)
+
+```text
+Phase 8 (Release Completion: PyInstaller .exe + Clean-Machine Smoke)
    │
-   ├──────────────────────────┐
-   ▼                          ▼
-Phase 3 (Memory & RAG)    Phase 5 (Voice)     Phase 6 (Vision & Biometrics)
-   │                                              [Parallel with Phases 3–4]
    ▼
-Phase 4 (Agents & Planner)
+Phase 9 (Tool-Calling Loop, CoreEngine Tool Wiring & Permission Model v2)
    │
-   ▼
-Phase 7 (Tools, Sandbox & Security UI)  ◄── Phase 1 Security Foundations
-   │
-   ▼
-Phase 8 (Settings, Lifecycle, Windows Integration, Backups & Packaging)
-3. Stage 2.8 Gate B: Conversation Management, Retry & Model UI
+   ├──────────────────────────┬──────────────────────────┐
+   ▼                          ▼                          ▼
+Phase 10                   Phase 11                   Phase 13
+(Filesystem Operator)      (Screen Awareness/OCR/VLM) (Developer & Git)
+   │                          │                          │
+   │                          ▼                          │
+   │                       Phase 12                      │
+   │                       (Windows UIA & Input)         │
+   │                          │                          │
+   │                          ▼                          │
+   │                       Phase 14                      │
+   │                       (Browser Automation)          │
+   │                          │                          │
+   └──────────────────────────┴──────────────────────────┘
+                              │ 
+                              ▼
+                           Phase 15
+                           (Multi-Step Plan-Act-Verify & Proactive)
+                              │
+                              ▼
+                           Phase 16
+                           (Cinematic Unified Operator UX)
+```
 
-Prerequisite: Gate A (GO verified) · Current Target
+---
 
-Step	Scope	Key Modules	Verification Gate
-B1	Startup stale-generation reconciliation: durably transition prior-session pending/streaming rows (owner_session_id != current_session_id) to interrupted (ErrorCategory.INTERRUPTED) on startup.	conversations/repository.py, conversations/service.py, desktop/application.py	Unit + jarvis_test integration + startup UI tests
-B2	Conversation history & management: populate WorkspaceWindow sidebar & HistoryView (list, search, switch, local auto-title, rename, delete with confirmation + cascade + active-pointer cleanup).	conversations/repository.py, conversations/service.py, chat_controller.py, workspace_window.py, views/history_view.py	Switching blocked while busy/finalizing; cascade delete & pointer cleanup verified in jarvis_test
-B3	Explicit Turn Retry & message actions: Retry button on failed/cancelled/interrupted assistant bubbles via persist_retry(), plus copy & metadata display.	chat_models.py, chat_controller.py, views/message_bubble.py, views/chat_view.py	Assistant-only retry via retry_of_request_id; no user-message duplication; cancellation/finalization race tests
-B4	Provider/Model selector UI & DB recovery: Auto, Ollama:<model>, Groq:<model> selector + Retry DB button reusing DatabaseService.health_check() + ConversationService.	core/engine.py, database/connection.py, chat_controller.py, views/chat_view.py	Explicit Groq still enforces consent + 2-message payload; failed DB retry keeps UI locked
-B5	Gate B independent audit.	All Gate B files	Full pytest + 32+ jarvis_test integration + Ruff + independent audit
-4. Phase 3: Six-Tier Memory & Local Knowledge (pgvector)
+## 6. Authoritative Sequential Roadmap (Phases 9–16)
 
-Prerequisite: Stage 2.8 Gate B
+### Phase 9 — Release Completion, Tool-Calling Loop & Permission Model Hardening
+**Prerequisite:** Phases 1–8 foundation  
+**Status:** Next Target (pending Phase 8 `.exe` smoke test)
 
-Step	Scope	Key Modules	Verification Gate
-3.1	Working & Short-Term Memory (task scratchpad + ring buffer integrated into local history).	memory/working_memory.py, memory/short_term.py, memory/conversation.py	Token/message bound tests; cloud payload excludes history
-3.2	Local Embedding Service (Ollama embeddings matching migration embedding_dim, bounded timeouts).	memory/embeddings.py, config/settings.py	Unit tests + jarvis_test vector dimension parity
-3.3	Semantic & Episodic Stores + Dedup (memories & episodes HNSW pgvector retrieval, cosine dedup, recency/importance scoring).	memory/long_term.py, memory/manager.py	jarvis_test insert, dedup, top-k retrieval, deletion
-3.4	User Preferences & Consolidation Proposals (propose candidates with confidence scores; explicit Remember/Forget; procedural workflows stored in memories with kind="procedural" or via explicit migration).	memory/preferences.py, memory/manager.py	Zero unapproved messages become permanent
-3.5	Local Document/Folder RAG (opt-in PDF/Markdown/code indexing into pgvector for local Ollama Q&A).	memory/rag.py, core/events.py	Cloud isolation test: RAG chunks never enter CloudPayload
-3.6	Workspace Memory View (approve, edit, pin, delete proposed/stored memories).	desktop/views/memory_view.py, workspace_window.py	UI tests + Phase 3 independent audit
-5. Phase 4: Autonomous Agents, Planner & HUD Activity
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **9.1** | Complete Phase 8 release gate: build PyInstaller `.exe` bundle and execute clean-machine Windows 11 smoke test. | `packaging/`, `docs/deployment/RELEASE_PROCESS.md` | `dist/JARVIS/JARVIS.exe` builds cleanly; bundle audit passes; cold start < 3s on clean Windows 11 |
+| **9.2** | Wire `filesystem` (`fs.*`) and `system` (`sys.*`) tools into `CoreEngine._build_tools()` with explicit `FilesystemConfig` / `SystemToolsConfig` from `Settings`; register `coding` & `productivity` agents in `CoreEngine`. | `core/engine.py`, `config/settings.py`, `tools/filesystem.py`, `tools/system.py` | All built-in tools & agents discoverable via `CoreEngine`; default-deny enforced |
+| **9.3** | Implement bounded local LLM tool-calling / action loop connecting `ChatService` & `AgentManager` to `ExecutionSandbox` (local Ollama primary; cloud payload never receives tool outputs). | `intelligence/chat_service.py`, `agents/manager.py`, `security/sandbox.py` | Tool calls route 100% through `ExecutionSandbox`; `CloudPayload` isolation tests pass |
+| **9.4** | Evolve `PermissionPolicy`, `ToolRiskLevel`, and `Capability` to 4-tier risk (`READ_ONLY`, `REVERSIBLE`, `STATE_CHANGING`, `DESTRUCTIVE`), add default-deny operator capabilities (`screen:capture`, `ui:automation`, `input:control`, `browser:automation`), and persist policy in `app_settings`. | `security/permissions.py`, `tools/models.py`, `desktop/views/security_view.py` | Default-deny verified for all new capabilities; policy survives restart |
 
-Prerequisite: Phase 3
+### Phase 10 — Safe Filesystem Operator (`src/jarvis/system/filesystem/`)
+**Prerequisite:** Phase 9
 
-Step	Scope	Key Modules	Verification Gate
-4.1	Agent Contracts & Manager (BaseAgent, AgentManager, concurrency limits, cancellation, kill-switch registration, agent_runs DB persistence).	agents/base_agent.py, agents/manager.py, core/events.py	Concurrency, cancellation, and persistence tests
-4.2	Task Planner (decompose goals into dependency-ordered steps using working memory).	agents/planner.py	Deterministic plan DAG & failure-stop tests
-4.3	Built-in Agents (ChatAgent, ResearchAgent, read-only SystemAgent).	agents/builtin/	Isolated execution & privacy tests
-4.4	Scheduled/Recurring Tasks (local timer/cron runner integrated with LifecycleManager).	agents/scheduler.py	Graceful shutdown drains/cancels scheduled runs
-4.5	Workspace Agents View & HUD Activity Feed.	desktop/views/agents_view.py, desktop/windows/hud_window.py	Live event-bridge updates & Workspace UI tests
-6. Phase 5: Voice & Audio Interaction
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **10.1** | Migrate/extend `tools/filesystem.py` into `src/jarvis/system/filesystem/`: scoped file reading, line-range inspection, unified diff/patch editing (`STATE_CHANGING`), and reversible move-to-trash (`REVERSIBLE`). | `system/filesystem/` | Zero path traversal; symlink/junction rejection; permanent delete requires explicit `DESTRUCTIVE` approval |
+| **10.2** | Safe archive extraction & compression (Zip/Tar) with Zip-Slip, symlink entry, size-bomb, and TOCTOU defenses. | `system/filesystem/archives.py` | Adversarial traversal/symlink/bomb tests pass 100% |
+| **10.3** | Document & PDF/Office text extraction integrated with `LocalDocumentIndexer` (`memory/rag.py`) and exposed as read-only RAG search tools. | `system/filesystem/`, `memory/rag.py` | Local-only indexing & query; zero cloud leakage |
 
-Prerequisite: Phase 2 (can run in parallel with Phases 3–4)
+### Phase 11 — Screen Awareness & Local VLM/OCR (`src/jarvis/system/computer/`)
+**Prerequisite:** Phase 9
 
-Step	Scope	Key Modules	Verification Gate
-5.1	Audio I/O & VAD (sounddevice capture/playback, VAD, graceful missing-mic fallback).	voice/audio_io.py, voice/vad.py	Mocked audio tests & device failure fallback
-5.2	Local STT (faster-whisper streaming transcription, push-to-talk + continuous mode).	voice/stt.py	Transcription pipeline & cancellation tests
-5.3	Wake Word (OpenWakeWord offline "Jarvis" detection) & Voice Controller.	voice/wake_word.py, voice/service.py	Wake → listen → ChatController.send() routing
-5.4	Local TTS (Piper TTS streaming synthesis, interrupt-on-barge-in, mute toggle).	voice/tts.py	Barge-in cancellation & audio-level events
-5.5	UI Controls (mic/mute toggles + audio-reactive OrbWidget).	desktop/common/orb.py, floating_window.py, hud_window.py	UI tests + Phase 5 verification
-7. Phase 6: Vision, Local Biometrics & Gestures
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **11.1** | In-memory Windows screen/window capture provider (`screen:capture`, default-deny) respecting UIPI boundaries, memory bounds, and zero disk persistence. | `system/computer/screen.py` | Zero raw-frame disk writes; buffer zeroed on completion/kill-switch |
+| **11.2** | Local OCR + local Ollama multimodal VLM screen understanding wired into `sys.screenshot_ocr` and new `computer.inspect_screen` tool. | `system/computer/vision_ocr.py`, `tools/system.py` | Screen bytes/text never enter `CloudPayload` |
+| **11.3** | Active window, foreground app, and display metadata collector (read-only). | `system/computer/context.py` | Bounded metadata; UIPI-safe |
 
-Prerequisite: Phase 1/2 (can run in parallel with Phase 5)
+### Phase 12 — Windows Application & Desktop Automation (`src/jarvis/system/windows/` & `computer/`)
+**Prerequisite:** Phase 11
 
-Step	Scope	Key Modules	Verification Gate
-6.1	Camera Service (OpenCV frame capture in memory only, explicit opt-in toggle, visible indicator).	vision/camera.py	Zero raw-frame disk writes; clean release on disable/shutdown
-6.2	Local Biometric Store & Face Recognition (InsightFace embeddings stored only in Windows DPAPI, never Postgres/logs/cloud).	security/biometrics.py, vision/face.py	Security test proving embeddings never touch Postgres or CloudPayload
-6.3	Profile Greeting, Auto-Lock & Gesture Controls (MediaPipe hand gestures for HUD/Floating toggles).	vision/gestures.py, vision/service.py	Greeting event, gesture debounce & kill-switch tests
-8. Phase 7: Tools, Sandbox, Security UI & Windows Automation
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **12.1** | Window management tools (enumerate, focus, minimize, maximize, resize) under `ui:automation` (default-deny). | `system/windows/manager.py` | Respects UIPI/UAC; no silent elevation |
+| **12.2** | Windows UI Automation (UIA) accessibility tree inspection and allowlisted element invocation. | `system/windows/uia.py` | Read-only tree inspection separated from state-changing invoke |
+| **12.3** | Default-deny mouse & keyboard input synthesis (`input:control`) with per-action/bounded-session approval, rate limits, and instant kill-switch abort. | `system/computer/input.py` | Unapproved input blocked; kill switch halts mid-sequence |
 
-Prerequisite: Phase 4 + Phase 1 Security Foundations
+### Phase 13 — Developer Operator Workflows (`src/jarvis/system/developer/`)
+**Prerequisite:** Phase 10
 
-Step	Scope	Key Modules	Verification Gate
-7.1	Typed Tool Registry & Execution Sandbox (ToolSpec, capability declarations, timeouts, pre-execution PermissionPolicy + CommandAllowlist).	tools/registry.py, security/sandbox.py	Default-deny dangerous; unapproved calls blocked before execution
-7.2	Interactive Approval UI & DB-Backed Audit (ApprovalService → approval cards, dual-write to append-only audit_log with correlation IDs, auto-kill-switch on repeated failures).	desktop/views/approval_overlay.py, security/audit.py	Fail-closed timeout/close tests; append-only audit_log DB tests
-7.3	Core Windows Tools (safe file read/organize, app launcher, clipboard manager, screenshot + local OCR/VLM, live CPU/RAM/GPU/disk telemetry).	tools/filesystem.py, tools/system.py, tools/clipboard.py, tools/telemetry.py	Path traversal/input validation & approval gate per destructive action
-7.4	Workspace Security, Audit & Telemetry UI (permission toggles, allowlist editor, audit_log viewer, HUD telemetry gauges).	desktop/views/security_view.py, hud_window.py	UI tests + end-to-end security audit
-9. Phase 8: Settings, Windows Integration, Reliability, Backups & Packaging
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **13.1** | Project & repository analyzer (language/framework detection, dependency & symbol indexing) wired to `CodingAgent`. | `system/developer/project.py`, `agents/builtin/coding_agent.py` | Read-only analysis scoped to approved workspace roots |
+| **13.2** | Allowlisted test, lint, and build runner (`CommandAllowlist` + `ExecutionSandbox`, no arbitrary shell). | `system/developer/runner.py` | Non-allowlisted commands rejected before execution |
+| **13.3** | Git operator tools (`status`, `diff`, `log` as `READ_ONLY`; `branch`, `stage`, `commit` as `STATE_CHANGING` with approval; `push`/`reset` as `DESTRUCTIVE`). | `system/developer/git.py` | Every mutating Git op requires fingerprint-bound approval |
 
-Prerequisite: Phases 3, 4, 5, 6, and 7
+### Phase 14 — Controlled Browser & External Integrations (`src/jarvis/system/browser/`)
+**Prerequisite:** Phase 12
 
-Step	Scope	Key Modules	Verification Gate
-8.1	Full Settings UI (models, themes/accents, voice/camera toggles, hotkeys, DPAPI key manager, retention/backup config).	desktop/views/settings_view.py, config/settings.py	Settings persistence & DPAPI isolation tests
-8.2	Global Summon Hotkeys & Windows Toast Notifications.	desktop/hotkeys.py, desktop/tray.py	Hotkey registration, conflict handling & cleanup
-8.3	Scheduled Backups & Restore (scripts/backup_db.py / restore_db.py, retention).	scripts/backup_db.py, scripts/restore_db.py	Backup/restore round-trip against jarvis_test
-8.4	Performance Tuning & PyInstaller Packaging (cold start < 3 s, local first token < 500 ms).	packaging/, pyproject.toml	Clean-machine Windows 11 smoke test
-8.5	Application Lifecycle & Crash Recovery (single-instance lock, graceful shutdown, managed worker cleanup, crash recovery without auto-replaying destructive actions).	desktop/application.py, core/lifecycle.py, core/events.py, conversations/service.py	Forced termination/restart, DB interruption during shutdown, no duplicate destructive execution
-8.6	Windows 11 Integration (optional startup-with-Windows registration/removal, tray controls, Windows notifications, DPI scaling, global shortcut conflicts).	desktop/tray.py, desktop/hotkeys.py, desktop/windows_integration.py	Startup reg/unreg, tray, notification, hotkey conflict & clean-machine tests
-8.7	Diagnostics & Release Validation (privacy-safe local diagnostic report, dependency/PG/pgvector/Ollama/model health checks, fresh install & clean uninstall validation).	diagnostics/, desktop/views/settings_view.py, packaging/	Secret-leak regression tests, missing dependency scenarios, install/uninstall & final release audit
-10. Standard Verification Gate (Required for Every Stage)
-Unit & UI tests: python -m pytest tests/unit tests/ui -v --tb=short
-PostgreSQL integration tests (against jarvis_test only, 0 skipped): python -m pytest tests/integration/test_conversation_persistence.py tests/integration/test_migration_0002.py tests/integration/test_db_session_lifecycle.py tests/integration/test_database.py -v --tb=short
-Privacy & security regression tests: python -m pytest tests/unit/test_imports.py tests/unit/test_cloud_payload.py tests/unit/test_consent.py tests/unit/test_security.py -v --tb=short
-Ruff: python -m ruff check . and python -m ruff format --check <changed_files>
-Independent read-only acceptance audit confirming jarvis dev DB and privacy contracts are untouched.
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **14.1** | Isolated local browser automation engine (`browser:automation`, default-deny) with domain allowlist and read-only page inspection. | `system/browser/` | Non-allowlisted domains blocked; no credential harvesting |
+| **14.2** | Approval-gated browser actions (navigation, form fill, click) with strict separation from `CloudPayload`. | `system/browser/actions.py` | Every state-changing browser action audited & approved |
+
+### Phase 15 — Multi-Step Operator Planning, Verification & Proactive Assistance
+**Prerequisite:** Phases 10–14
+
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **15.1** | Plan-Act-Verify-Recover loop in `TaskPlanner` using `ExecutionSandbox` tools and post-action verification checks. | `agents/planner.py`, `agents/recovery.py` | Failed verification halts plan and preserves state |
+| **15.2** | Proactive assistance & rule-based Windows notifications (resource alerts, scheduled digests, task completion) with quiet-hours & consent controls. | `agents/scheduler.py`, `desktop/tray.py` | Respects kill switch and user notification preferences |
+
+### Phase 16 — Unified Cinematic Native Desktop Experience
+**Prerequisite:** Phase 15
+
+| Step | Scope | Key Modules | Acceptance Criteria |
+|---|---|---|---|
+| **16.1** | HUD live operator telemetry, active plan/tool feed, and screen-awareness indicators (pure PySide6 `QPainter` + `QPropertyAnimation`). | `desktop/windows/hud_window.py` | 60fps animations; zero core imports |
+| **16.2** | Workspace operator inspector (live tool timeline, diff/approval previews, permission profiles) and Floating quick-operator bar. | `desktop/windows/workspace_window.py`, `floating_window.py` | All three modes share single `AppState` and `CoreEngine` |
+
+---
+
+## 7. Standard Verification Gate (Required for Every Phase/Stage)
+- **Unit & UI tests:** `python -m pytest tests/unit tests/ui tests/security -v --tb=short`
+- **PostgreSQL integration tests (against `jarvis_test` only, 0 skipped):**
+  `python -m pytest tests/integration/test_conversation_persistence.py tests/integration/test_migration_0002.py tests/integration/test_db_session_lifecycle.py tests/integration/test_database.py -v --tb=short`
+- **Privacy & security regression tests:**
+  `python -m pytest tests/unit/test_imports.py tests/unit/test_cloud_payload.py tests/unit/test_consent.py tests/unit/test_security.py tests/security/test_adversarial_phase7.py -v --tb=short`
+- **Lint & format:** `python -m ruff check .` and `python -m ruff format --check <changed_files>`
+- **Independent read-only acceptance audit** confirming `jarvis` dev DB and privacy/security contracts are untouched.
