@@ -85,7 +85,7 @@ def test_permission_default_deny_dangerous() -> None:
     safe = ToolPermission(
         "clipboard_read", RiskLevel.SAFE, frozenset({Capability.CLIPBOARD})
     )
-    assert not policy.is_allowed(dangerous)   # default deny
+    assert not policy.is_allowed(dangerous)  # default deny
     assert policy.is_allowed(safe)
 
 
@@ -184,3 +184,40 @@ def test_audit_append_only(settings) -> None:
     assert entries[0]["seq"] == 1
     assert entries[1]["seq"] == 2
     assert entries[0]["detail"] == {"app": "notepad"}
+
+
+def test_credentials_module_imports_on_linux_and_dpapi_fails_closed(
+    settings, monkeypatch
+) -> None:
+    """Non-Windows import must not touch ctypes.windll and DPAPI must fail closed."""
+    import ctypes
+    import importlib
+    import sys
+
+    from jarvis.core.exceptions import CredentialStoreError
+    from jarvis.security import credentials as cred_mod
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+    reloaded = importlib.reload(cred_mod)
+    try:
+        assert reloaded._crypt32 is None  # noqa: SLF001
+        assert reloaded._kernel32 is None  # noqa: SLF001
+
+        store = reloaded.CredentialStore(settings)
+        with pytest.raises(CredentialStoreError):
+            store.store_secret("api_key", "super-secret")
+        assert not (store._dir / "api_key.bin").exists()  # noqa: SLF001
+
+        # Even if a blob exists on disk, unprotect must fail closed (no plaintext)
+        store._dir.mkdir(parents=True, exist_ok=True)  # noqa: SLF001
+        (store._dir / "api_key.bin").write_bytes(b"opaque-blob")  # noqa: SLF001
+        with pytest.raises(CredentialStoreError):
+            store.load_secret("api_key")
+        with pytest.raises(CredentialStoreError):
+            reloaded._dpapi_protect(b"data")  # noqa: SLF001
+        with pytest.raises(CredentialStoreError):
+            reloaded._dpapi_unprotect(b"data")  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        importlib.reload(cred_mod)
