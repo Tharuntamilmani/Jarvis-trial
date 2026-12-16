@@ -140,15 +140,25 @@ jobs:
           cache: 'pip'
           cache-dependency-path: pyproject.toml
 
-      - name: Install PostgreSQL client and Python dependencies
+      - name: Install PostgreSQL 16 client and Python dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-client
+          sudo apt-get install -y --no-install-recommends postgresql-client-16
+          if [ -d /usr/lib/postgresql/16/bin ]; then
+            echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          fi
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,telemetry]" PyYAML mcp pytest-mock numpy==1.26.4
 
       - name: Verify PostgreSQL 16, jarvis_test identity, pgvector, and Alembic migrations
         run: |
+          echo "pg_dump path: $(command -v pg_dump)"
+          echo "pg_restore path: $(command -v pg_restore)"
+          pg_dump --version
+          pg_restore --version
+          pg_dump --version | grep -qE '(^|[[:space:]])16\.[0-9]+'
+          pg_restore --version | grep -qE '(^|[[:space:]])16\.[0-9]+'
+          python -c "import shutil, subprocess; d, r = shutil.which('pg_dump'), shutil.which('pg_restore'); assert d and r, (d, r); vd, vr = subprocess.check_output([d, '--version'], text=True), subprocess.check_output([r, '--version'], text=True); assert ' 16.' in vd and ' 16.' in vr, (d, vd, r, vr); print('Verified Python PATH pg16 binaries:', d, r)"
           pg_isready -h localhost -p 5433 -U jarvis -d jarvis_test
           DB_NAME=$(psql -h localhost -p 5433 -U jarvis -d jarvis_test -tAc "SELECT current_database();")
           if [ "$DB_NAME" != "jarvis_test" ]; then
