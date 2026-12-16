@@ -67,11 +67,10 @@ class DesktopApplication:
             )
         )
         self.tray.camera_toggle_requested.connect(
-            lambda: self.vision.set_camera_enabled(
-                not self.state.vision_camera_active
-            )
+            lambda: self.vision.set_camera_enabled(not self.state.vision_camera_active)
         )
         self.state.notification.connect(self.tray.notify_event)
+        self.state.service_status_changed.connect(self._on_service_status_changed)
         self.app.installNativeEventFilter(self.hotkeys)
         self.hotkeys.register_hotkey(
             "summon_hud", "Ctrl+Shift+J", lambda: self.windows.switch_mode(Mode.HUD)
@@ -141,6 +140,7 @@ class DesktopApplication:
                 "Conversation persistence is unavailable. Messages cannot "
                 "be sent until the database is reachable.",
             )
+            self._trigger_database_reconnect()
         else:
             # Reconcile stale open generations from prior sessions, then
             # restore the active conversation.
@@ -152,9 +152,7 @@ class DesktopApplication:
                     await reconcile_stale()
                 active_id = await conversations.get_active_conversation_id()
                 if active_id:
-                    await self.chat.load_conversation(
-                        active_id, raise_on_error=True
-                    )
+                    await self.chat.load_conversation(active_id, raise_on_error=True)
                 await self.chat.refresh_conversations()
             except Exception:  # noqa: BLE001 - fail closed if DB unreachable
                 log.exception("conversation restoration failed")
@@ -164,6 +162,7 @@ class DesktopApplication:
                     "Conversation persistence is unavailable. Messages cannot "
                     "be sent until the database is reachable.",
                 )
+                self._trigger_database_reconnect()
 
         self.windows.attach_chat_controller(self.chat)
         self.voice.attach_chat_controller(self.chat)
@@ -256,6 +255,26 @@ class DesktopApplication:
 
     def _schedule_kill_switch(self) -> None:
         self._schedule(self._on_kill_switch())
+
+    def _trigger_database_reconnect(self) -> None:
+        """Kick off DatabaseService background health/reconnect if available."""
+        try_get = getattr(self.core.engine.registry, "try_get", None)
+        db = try_get("database") if try_get is not None else None
+        health_check = getattr(db, "health_check", None) if db is not None else None
+        if health_check is not None:
+            self._schedule(health_check())
+
+    def _on_service_status_changed(
+        self, service: str, status: str, _detail: str
+    ) -> None:
+        if (
+            not self._shutting_down
+            and service == "database"
+            and status == "healthy"
+            and self.chat is not None
+            and self.chat.persistence_unavailable
+        ):
+            self._schedule(self.chat.retry_persistence_connection())
 
     async def _await_ui_approval(self, event) -> bool:
         if self._approval_service is None:

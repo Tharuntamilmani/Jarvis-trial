@@ -120,15 +120,11 @@ async def test_tray_kill_switch_triggers_and_rearms(desktop) -> None:
     assert engine.kill_switch_active is False
 
 
-async def test_scheduled_task_exception_is_logged(
-    desktop, caplog
-) -> None:
+async def test_scheduled_task_exception_is_logged(desktop, caplog) -> None:
     async def boom() -> None:
         raise RuntimeError("probe failure")
 
-    with caplog.at_level(
-        logging.ERROR, logger="jarvis.desktop.application"
-    ):
+    with caplog.at_level(logging.ERROR, logger="jarvis.desktop.application"):
         desktop._schedule(boom())  # noqa: SLF001
         for _ in range(50):
             if not desktop._tasks:  # noqa: SLF001
@@ -136,14 +132,11 @@ async def test_scheduled_task_exception_is_logged(
             await asyncio.sleep(0)
 
     assert any(
-        "desktop async action failed" in record.message
-        for record in caplog.records
+        "desktop async action failed" in record.message for record in caplog.records
     )
 
 
-async def test_shutdown_is_idempotent_and_closes_windows(
-    desktop, monkeypatch
-) -> None:
+async def test_shutdown_is_idempotent_and_closes_windows(desktop, monkeypatch) -> None:
     await desktop.run()
     assert desktop.chat is not None
     await desktop.chat.wait_provider_refresh()
@@ -365,6 +358,41 @@ async def test_startup_reconcile_stale_failure_fails_closed(qapp) -> None:
         await app.chat.wait_provider_refresh()
         assert app.chat.persistence_unavailable is True
         assert app.chat.can_send("hello") is False
+    finally:
+        app.windows.shutdown()
+        app.tray.hide()
+
+
+async def test_database_recovery_signal_restores_persistence(qapp) -> None:
+    import asyncio
+    from jarvis.conversations.errors import PersistenceError
+    from tests.ui.chat_test_helpers import StubConversationPersistence
+
+    stub = StubConversationPersistence()
+    should_fail = True
+
+    async def flaky_active_id():
+        if should_fail:
+            raise PersistenceError("db down")
+        return None
+
+    stub.get_active_conversation_id = flaky_active_id  # type: ignore[method-assign]
+    core = _FakeCore()
+    core.engine.registry._values["conversations"] = stub  # noqa: SLF001
+    app = DesktopApplication(core, qapp)
+    try:
+        await app.run()
+        assert app.chat is not None
+        await app.chat.wait_provider_refresh()
+        assert app.chat.persistence_unavailable is True
+
+        # Database recovers and emits ServiceStatusChanged -> AppState signal
+        should_fail = False
+        app.state.apply_service_status("database", "healthy", "reconnected")
+        if app._tasks:  # noqa: SLF001
+            await asyncio.gather(*list(app._tasks), return_exceptions=True)  # noqa: SLF001
+        assert app.chat.persistence_unavailable is False
+        assert app.chat.persistence_available is True
     finally:
         app.windows.shutdown()
         app.tray.hide()

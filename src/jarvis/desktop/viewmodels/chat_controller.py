@@ -342,10 +342,7 @@ class ChatController(QObject):
     @property
     def persistence_available(self) -> bool:
         """True when a live persistence service is attached."""
-        return (
-            self._persistence is not None
-            and not self._persistence_unavailable
-        )
+        return self._persistence is not None and not self._persistence_unavailable
 
     @property
     def persistence_unavailable(self) -> bool:
@@ -425,9 +422,7 @@ class ChatController(QObject):
         self._active_message_id = assistant_message.id
         self._next_token_seq = 0
         # The first token always repaints; later tokens are coalesced.
-        self._last_token_emit = (
-            self._clock() - TOKEN_FLUSH_INTERVAL_SECONDS - 1.0
-        )
+        self._last_token_emit = self._clock() - TOKEN_FLUSH_INTERVAL_SECONDS - 1.0
         self._cancel_intents.discard(request_id)
         self._provider = ""
         self._model = ""
@@ -438,9 +433,7 @@ class ChatController(QObject):
 
         # Excludes the streaming placeholder; includes the new user turn.
         history = build_local_history(self._messages[:-1])
-        self._dispatch_task = self._spawn(
-            self._dispatch(request_id, history, content)
-        )
+        self._dispatch_task = self._spawn(self._dispatch(request_id, history, content))
         return request_id
 
     def can_retry(self, message_id: str) -> bool:
@@ -455,9 +448,7 @@ class ChatController(QObject):
             or self._conversation_id is None
         ):
             return False
-        target = next(
-            (m for m in self._messages if m.id == message_id), None
-        )
+        target = next((m for m in self._messages if m.id == message_id), None)
         if target is None or target.role != "assistant":
             return False
         if target.status not in (
@@ -494,9 +485,7 @@ class ChatController(QObject):
         self._active_request_id = request_id
         self._active_message_id = assistant_message.id
         self._next_token_seq = 0
-        self._last_token_emit = (
-            self._clock() - TOKEN_FLUSH_INTERVAL_SECONDS - 1.0
-        )
+        self._last_token_emit = self._clock() - TOKEN_FLUSH_INTERVAL_SECONDS - 1.0
         self._cancel_intents.discard(request_id)
         self._provider = ""
         self._model = ""
@@ -672,9 +661,7 @@ class ChatController(QObject):
                 )
                 return
             except Exception as exc:  # noqa: BLE001 - never leak internals
-                log.warning(
-                    "chat dispatch failed for %s", request_id, exc_info=True
-                )
+                log.warning("chat dispatch failed for %s", request_id, exc_info=True)
                 self._fail_start(
                     request_id,
                     f"Chat request could not be started ({type(exc).__name__}).",
@@ -801,9 +788,7 @@ class ChatController(QObject):
 
         return write
 
-    def _on_persistence_failed(
-        self, request_id: str, exc: BaseException
-    ) -> None:
+    def _on_persistence_failed(self, request_id: str, exc: BaseException) -> None:
         """Initial persistence failed: no rows exist, so undo the UI turn."""
         if request_id != self._active_request_id:
             return
@@ -822,9 +807,7 @@ class ChatController(QObject):
         """Remove only this request's optimistic bubbles; keep the rest."""
         ids = self._optimistic_ids
         if ids is not None:
-            kept = [
-                message for message in self._messages if message.id not in ids
-            ]
+            kept = [message for message in self._messages if message.id not in ids]
             if len(kept) != len(self._messages):
                 self._messages[:] = kept
         self._optimistic_ids = None
@@ -847,9 +830,7 @@ class ChatController(QObject):
         if message is not None:
             message.status = STATUS_FAILED
             message.error_category = ErrorCategory.PERSISTENCE_ERROR.value
-            message.error = (
-                "The conversation could not be prepared for the model."
-            )
+            message.error = "The conversation could not be prepared for the model."
             self.message_updated.emit(message)
         self._begin_finalize(
             request_id,
@@ -859,9 +840,7 @@ class ChatController(QObject):
             0,
         )
         self._finish_active(request_id)
-        self.error_occurred.emit(
-            "This message could not be sent to the model."
-        )
+        self.error_occurred.emit("This message could not be sent to the model.")
 
     # -- Stop / cancel ----------------------------------------------------------
 
@@ -977,9 +956,7 @@ class ChatController(QObject):
             if partial_content:
                 message.content = partial_content
             message.status = STATUS_FAILED
-            message.error = (detail or "Chat request failed.")[
-                :_MAX_ERROR_DETAIL
-            ]
+            message.error = (detail or "Chat request failed.")[:_MAX_ERROR_DETAIL]
             message.error_category = ErrorCategory.PROVIDER_ERROR.value
             self.message_updated.emit(message)
         self._begin_finalize(
@@ -991,9 +968,7 @@ class ChatController(QObject):
         )
         self._finish_active(request_id)
 
-    def _on_stream_cancelled(
-        self, request_id: str, partial_content: str
-    ) -> None:
+    def _on_stream_cancelled(self, request_id: str, partial_content: str) -> None:
         if request_id != self._active_request_id:
             return
         message = self._active_message()
@@ -1141,10 +1116,7 @@ class ChatController(QObject):
         self._finalizing = True
         # Snapshot conversation identity so the reset only affects this one.
         self._finalizing_conversation_id = self._conversation_id
-        if (
-            request_id is not None
-            and request_id not in self._registered_requests
-        ):
+        if request_id is not None and request_id not in self._registered_requests:
             self._cancel_intents.add(request_id)
         self.status_changed.emit()
         task = self._spawn(self._finalize_and_reset(finalize_request_id))
@@ -1308,10 +1280,7 @@ class ChatController(QObject):
             return False
         if payload.request_id != request_id:
             return False
-        if (
-            self._consent_future is not None
-            and not self._consent_future.done()
-        ):
+        if self._consent_future is not None and not self._consent_future.done():
             # Another prompt is already pending: never replace it.
             return False
         if not payload.user_message.strip():
@@ -1329,6 +1298,10 @@ class ChatController(QObject):
             scope=payload.scope_description,
             fingerprint=payload.fingerprint,
             created_at=datetime.now(),
+            expires_at=proposal.expires_at,
+            ttl_seconds=proposal.ttl_seconds,
+            one_time=proposal.one_time,
+            monotonic_deadline=proposal.monotonic_deadline,
         )
         self._consent_future = future
         self._consent_request = request
@@ -1363,6 +1336,17 @@ class ChatController(QObject):
         if request.request_id != request_id:
             return False
         if fingerprint and fingerprint != request.fingerprint:
+            return False
+        expired = (
+            request.monotonic_deadline > 0
+            and time.monotonic() >= request.monotonic_deadline
+        ) or (
+            request.monotonic_deadline <= 0
+            and request.expires_at > 0
+            and time.time() >= request.expires_at
+        )
+        if granted and expired:
+            future.set_result(False)
             return False
         future.set_result(granted)
         return True
@@ -1423,9 +1407,7 @@ class ChatController(QObject):
             log.warning("cached provider status unavailable", exc_info=True)
             self._provider_statuses = {}
 
-    def _on_provider_health(
-        self, provider: str, available: bool, detail: str
-    ) -> None:
+    def _on_provider_health(self, provider: str, available: bool, detail: str) -> None:
         current = self._provider_statuses.get(provider)
         if current is None:
             status = ProviderStatus(
@@ -1464,8 +1446,8 @@ class ChatController(QObject):
         self._loading_conversation = True
         try:
             try:
-                stored: list[StoredMessage] = (
-                    await self._persistence.load_conversation(conversation_id)
+                stored: list[StoredMessage] = await self._persistence.load_conversation(
+                    conversation_id
                 )
             except asyncio.CancelledError:
                 raise
@@ -1582,11 +1564,7 @@ class ChatController(QObject):
 
     async def delete_conversation(self, conversation_id: str) -> bool:
         """Delete a persisted conversation; resets UI if it was active."""
-        if (
-            self._persistence is None
-            or self._closing
-            or self._persistence_unavailable
-        ):
+        if self._persistence is None or self._closing or self._persistence_unavailable:
             return False
         if conversation_id == self._conversation_id and (
             self._busy or self._finalizing
@@ -1613,11 +1591,7 @@ class ChatController(QObject):
 
     async def retry_persistence_connection(self) -> bool:
         """Attempt bounded recovery when conversation persistence is unavailable."""
-        if (
-            self._persistence is None
-            or self._closing
-            or self._recovering_persistence
-        ):
+        if self._persistence is None or self._closing or self._recovering_persistence:
             return False
         self._recovering_persistence = True
         try:
@@ -1761,9 +1735,7 @@ class ChatController(QObject):
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - shutdown must stay deterministic
-            log.warning(
-                "shutdown cancel failed for %s", request_id, exc_info=True
-            )
+            log.warning("shutdown cancel failed for %s", request_id, exc_info=True)
 
     # -- Helpers ---------------------------------------------------------------
 
@@ -1791,9 +1763,7 @@ class ChatController(QObject):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 continue
-            drain_reconcile = getattr(
-                self._persistence, "drain_reconcile", None
-            )
+            drain_reconcile = getattr(self._persistence, "drain_reconcile", None)
             if drain_reconcile is not None:
                 await drain_reconcile()
             return

@@ -86,9 +86,7 @@ class CoreEngine:
             lambda: ProviderRegistry.create_default(settings, self.bus),
             cleanup=lambda reg: reg.close(),
         )
-        self.registry.register(
-            "credentials", lambda: CredentialStore(settings)
-        )
+        self.registry.register("credentials", lambda: CredentialStore(settings))
         from jarvis.config.preferences import PreferencesService
 
         async def _build_preferences():
@@ -101,6 +99,7 @@ class CoreEngine:
             return PreferencesService(database=db, credentials=creds)
 
         self.registry.register("preferences", _build_preferences)
+
         async def _build_audit():
             db = None
             try:
@@ -110,9 +109,7 @@ class CoreEngine:
             return AuditService(settings, self.bus, database=db)
 
         self.registry.register("audit", _build_audit)
-        self.registry.register(
-            "permissions", lambda: PermissionPolicy.default_policy()
-        )
+        self.registry.register("permissions", lambda: PermissionPolicy.default_policy())
         self.registry.register("allowlist", lambda: CommandAllowlist())
         self.registry.register(
             "approval",
@@ -123,11 +120,30 @@ class CoreEngine:
             "kill_switch",
             lambda: KillSwitchService(settings, self.bus, self.lifecycle),
         )
+        from jarvis.core.resource_orchestrator import (
+            OllamaProviderRuntimeAdapter,
+            ResourceOrchestrator,
+        )
+
+        async def _build_resources():
+            orch = ResourceOrchestrator(settings=settings, bus=self.bus)
+            try:
+                providers = await self.registry.get("providers")
+                ollama = providers.get("ollama")
+                if ollama is not None:
+                    orch.attach_ollama_runtime(OllamaProviderRuntimeAdapter(ollama))
+                    if hasattr(ollama, "set_warm_probe"):
+                        ollama.set_warm_probe(orch.is_ollama_model_loaded)
+            except Exception:  # noqa: BLE001
+                log.debug("ollama runtime unavailable during ResourceOrchestrator init")
+            return orch
+
+        self.registry.register("resources", _build_resources)
+
         from jarvis.intelligence.consent import ConsentManager
 
-        self.registry.register(
-            "consent", lambda: ConsentManager(settings, self.bus)
-        )
+        self.registry.register("consent", lambda: ConsentManager(settings, self.bus))
+        from jarvis.intelligence.fast_path_router import FastPathRouter
         from jarvis.intelligence.router import LLMRouter
 
         async def _build_router():
@@ -135,7 +151,18 @@ class CoreEngine:
             consent = await self.registry.get("consent")
             audit = await self.registry.get("audit")
             kill_switch = await self.registry.get("kill_switch")
-            return LLMRouter(
+            resources = None
+            try:
+                resources = await self.registry.get("resources")
+            except Exception:  # noqa: BLE001
+                resources = None
+            fast_path = FastPathRouter(
+                settings=settings,
+                providers=providers,
+                bus=self.bus,
+                resources=resources,
+            )
+            router = LLMRouter(
                 settings=settings,
                 providers=providers,
                 bus=self.bus,
@@ -143,7 +170,10 @@ class CoreEngine:
                 audit=audit,
                 lifecycle=self.lifecycle,
                 kill_switch=kill_switch,
+                fast_path=fast_path,
             )
+            fast_path.attach_router(router)
+            return router
 
         self.registry.register("router", _build_router)
 
@@ -212,9 +242,7 @@ class CoreEngine:
         if not self.safe_mode:
             self._assemble_optional_subsystems(settings)
 
-        self.lifecycle.set_health_check(
-            "database", lambda: self._database_health()
-        )
+        self.lifecycle.set_health_check("database", lambda: self._database_health())
         self.lifecycle.set_health_check(
             "kill_switch", lambda: not self.lifecycle.kill_switch_active
         )
@@ -239,11 +267,11 @@ class CoreEngine:
             EnergyVAD,
             FasterWhisperSTT,
             OpenWakeWordEngine,
-            PiperTTSEngine,
             SoundDeviceAudioIO,
             SpeechSynthesizer,
             SpeechTranscriber,
             VoiceService,
+            create_tts_engine,
         )
 
         # Phase 7.1-7.3 / 9.2: typed ToolRegistry and centralized ExecutionSandbox
@@ -260,7 +288,7 @@ class CoreEngine:
         )
 
         def _build_tools():
-            reg = ToolRegistry()
+            reg = ToolRegistry(strict_governance=True)
             register_telemetry_tools(reg)
             register_clipboard_tools(reg)
             register_filesystem_tools(
@@ -268,6 +296,9 @@ class CoreEngine:
                 FilesystemConfig(allowed_roots=settings.filesystem_allowed_roots),
             )
             register_system_tools(reg, SystemToolsConfig())
+            from jarvis.tools.web import register_web_tools
+
+            register_web_tools(reg, settings)
             return reg
 
         self.registry.register("tools", _build_tools)
@@ -284,6 +315,7 @@ class CoreEngine:
                 allowlist=allowlist,
                 approval=approval,
                 audit=audit,
+                require_classified_specs=True,
                 lifecycle=self.lifecycle,
             )
 
@@ -360,6 +392,9 @@ class CoreEngine:
 
         def _build_voice():
             audio_io = SoundDeviceAudioIO()
+            resources = self.registry.try_get("resources")
+            kill_switch = self.registry.try_get("kill_switch")
+            tts_engine = create_tts_engine(settings, resources=resources)
             return VoiceService(
                 audio_io=audio_io,
                 device_manager=AudioDeviceManager(audio_io, self.bus),
@@ -368,7 +403,11 @@ class CoreEngine:
                 bus=self.bus,
                 wake_word=OpenWakeWordEngine(),
                 synthesizer=SpeechSynthesizer(
-                    PiperTTSEngine(), audio_io, self.bus
+                    tts_engine,
+                    audio_io,
+                    self.bus,
+                    kill_switch=kill_switch,
+                    resources=resources,
                 ),
                 lifecycle=self.lifecycle,
             )
@@ -428,8 +467,7 @@ class CoreEngine:
     async def service_statuses(self) -> dict[str, str]:
         await self.lifecycle.check_all_health()
         return {
-            name: str(status.value)
-            for name, status in self.lifecycle.statuses.items()
+            name: str(status.value) for name, status in self.lifecycle.statuses.items()
         }
 
     async def trigger_kill_switch(self, reason: str = "") -> None:
@@ -490,9 +528,7 @@ class CoreEngine:
                 raise
             except Exception:  # noqa: BLE001 - never leak exception text
                 failed.add(provider_id)
-                log.warning(
-                    "provider health check failed for %s", provider_id
-                )
+                log.warning("provider health check failed for %s", provider_id)
 
         statuses = self.provider_status_snapshot()
         for provider_id in failed:
@@ -516,9 +552,7 @@ class CoreEngine:
                 provider = providers.get(provider_id)
                 listed = await provider.list_models()
                 models = [
-                    str(getattr(m, "id", m))
-                    for m in listed
-                    if getattr(m, "id", m)
+                    str(getattr(m, "id", m)) for m in listed if getattr(m, "id", m)
                 ]
             except asyncio.CancelledError:
                 raise
@@ -553,7 +587,8 @@ class CoreEngine:
         else:
             available = bool(health_info.get("available"))
             detail = str(
-                health_info.get("detail") or ("available" if available else "unavailable")
+                health_info.get("detail")
+                or ("available" if available else "unavailable")
             )
             privacy = str(health_info.get("privacy") or privacy)
 
@@ -580,8 +615,7 @@ class CoreEngine:
     @property
     def status_summary(self) -> dict[str, str]:
         return {
-            name: str(status.value)
-            for name, status in self.lifecycle.statuses.items()
+            name: str(status.value) for name, status in self.lifecycle.statuses.items()
         }
 
     @staticmethod

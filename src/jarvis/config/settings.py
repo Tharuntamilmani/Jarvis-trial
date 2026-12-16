@@ -47,9 +47,7 @@ class Settings(BaseSettings):
     log_dir: Path = PROJECT_ROOT / "logs"
 
     # Database
-    database_url: str = (
-        "postgresql+asyncpg://jarvis:jarvis@localhost:5432/jarvis"
-    )
+    database_url: str = "postgresql+asyncpg://jarvis:jarvis@localhost:5432/jarvis"
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_pool_recycle_seconds: int = 300
@@ -77,8 +75,44 @@ class Settings(BaseSettings):
     # Disable reasoning ("think") channel for thinking models like qwen3.
     # Reasoning otherwise consumes the token budget before any answer text.
     ollama_think: bool = False
+    ollama_chat_read_timeout_seconds: float = Field(default=90.0, gt=1.0)
+    ollama_cold_load_timeout_seconds: float = Field(default=180.0, gt=1.0)
+    ollama_ps_timeout_seconds: float = Field(default=15.0, gt=0.5)
+    # ResourceOrchestrator budgets & thresholds (v2 Phase 1 Step 4)
+    resource_ram_reserve_mb: float = Field(default=1024.0, ge=0.0)
+    resource_vram_reserve_mb: float = Field(default=384.0, ge=0.0)
+    resource_elevated_pressure_pct: float = Field(default=75.0, ge=10.0, le=99.0)
+    resource_high_pressure_pct: float = Field(default=88.0, ge=10.0, le=99.0)
+    resource_critical_pressure_pct: float = Field(default=95.0, ge=10.0, le=100.0)
+    resource_ollama_unload_timeout_seconds: float = Field(default=30.0, gt=0.1)
+    ollama_unload_poll_initial_seconds: float = Field(default=0.05, gt=0.005)
+    ollama_unload_poll_max_seconds: float = Field(default=1.0, gt=0.01)
+    resource_monitor_min_interval_seconds: float = Field(default=1.0, ge=0.0)
     groq_model: str = "llama-3.3-70b-versatile"
     groq_api_base: str = "https://api.groq.com/openai/v1"
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_api_base: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    openrouter_model: str = "openrouter/free"
+    openrouter_api_base: str = "https://openrouter.ai/api/v1"
+    mistral_model: str = "mistral-small-latest"
+    mistral_api_base: str = "https://api.mistral.ai/v1"
+    cloud_capability_pools: dict[str, tuple[str, ...]] = Field(
+        default_factory=lambda: {
+            "fast": ("groq", "gemini"),
+            "reasoning": ("gemini", "groq"),
+            "long_context": ("gemini", "openrouter"),
+            "general": ("groq", "mistral", "openrouter"),
+            "private": (),
+            "tool_loop": (),
+        }
+    )
+    cloud_fallback_enabled: bool = True
+    cloud_degraded_latency_ms: float = Field(default=2500.0, gt=0)
+    cloud_degraded_error_threshold: int = Field(default=2, ge=1, le=20)
+    cloud_default_cooldown_seconds: float = Field(default=60.0, ge=1.0, le=3600.0)
+    cloud_daily_quota_cooldown_seconds: float = Field(
+        default=3600.0, ge=60.0, le=86400.0
+    )
 
     # Security
     approval_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -103,11 +137,36 @@ class Settings(BaseSettings):
     tool_loop_max_calls_per_turn: int = Field(default=6, ge=1, le=20)
     tool_loop_max_duration_seconds: float = Field(default=60.0, gt=0, le=300.0)
     tool_loop_max_single_output_bytes: int = Field(default=16_384, ge=256, le=262_144)
-    tool_loop_max_cumulative_output_bytes: int = Field(default=32_768, ge=512, le=524_288)
+    tool_loop_max_cumulative_output_bytes: int = Field(
+        default=32_768, ge=512, le=524_288
+    )
     tool_loop_max_argument_bytes: int = Field(default=8_192, ge=128, le=65_536)
     tool_loop_max_model_retries: int = Field(default=1, ge=0, le=3)
     tool_loop_max_consecutive_failures: int = Field(default=2, ge=1, le=5)
     tool_loop_max_response_bytes: int = Field(default=32_768, ge=512, le=262_144)
+
+    # Web search & fetch (v2 Phase 1 Step 6)
+    web_search_provider: Literal["duckduckgo", "searxng"] = "duckduckgo"
+    web_searxng_url: str = ""
+    web_search_timeout_seconds: float = Field(default=10.0, gt=0, le=60.0)
+    web_fetch_timeout_seconds: float = Field(default=10.0, gt=0, le=60.0)
+    web_search_max_results: int = Field(default=5, ge=1, le=20)
+    web_fetch_max_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
+    web_fetch_max_text_chars: int = Field(default=20_000, ge=256, le=200_000)
+
+    # Voice TTS & optional Kokoro (v2 Phase 1 Step 7)
+    tts_provider: Literal["piper", "kokoro"] = "piper"
+    tts_piper_model_path: str = ""
+    kokoro_enabled: bool = False
+    kokoro_model_path: str = ""
+    kokoro_voices_path: str = ""
+    kokoro_voice: str = "af_heart"
+    tts_chunk_bytes: int = Field(default=8192, ge=1024, le=131_072)
+    tts_max_queue_utterances: int = Field(default=16, ge=1, le=64)
+    tts_max_queue_chunks: int = Field(default=8, ge=1, le=64)
+    tts_max_buffered_bytes: int = Field(default=524_288, ge=16_384, le=8_388_608)
+    tts_timeout_seconds: float = Field(default=20.0, gt=0, le=120.0)
+    tts_playback_timeout_seconds: float = Field(default=10.0, gt=0, le=60.0)
 
     # UI
     hotkey_quit: str = "Ctrl+Alt+Q"
@@ -120,6 +179,53 @@ class Settings(BaseSettings):
         if upper not in allowed:
             raise ValueError(f"log_level must be one of {allowed}")
         return upper
+
+    @field_validator("cloud_capability_pools")
+    @classmethod
+    def _validate_cloud_capability_pools(
+        cls, value: dict[str, tuple[str, ...] | list[str]]
+    ) -> dict[str, tuple[str, ...]]:
+        defaults: dict[str, tuple[str, ...]] = {
+            "fast": ("groq", "gemini"),
+            "reasoning": ("gemini", "groq"),
+            "long_context": ("gemini", "openrouter"),
+            "general": ("groq", "mistral", "openrouter"),
+            "private": (),
+            "tool_loop": (),
+        }
+        allowed_cloud = {"groq", "gemini", "openrouter", "mistral"}
+        local_only = {"private", "tool_loop"}
+        if not isinstance(value, dict):
+            raise ValueError("cloud_capability_pools must be a mapping")
+        merged = dict(defaults)
+        for raw_cap, raw_pool in value.items():
+            cap = str(raw_cap).strip().lower()
+            if cap not in defaults:
+                raise ValueError(f"unknown task capability: {raw_cap!r}")
+            if not isinstance(raw_pool, (tuple, list)):
+                raise ValueError(f"pool for {cap!r} must be a tuple or list")
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for raw_pid in raw_pool:
+                pid = str(raw_pid).strip().lower()
+                if pid in ("ollama", "local"):
+                    raise ValueError(
+                        f"local provider {pid!r} cannot be configured in cloud pool {cap!r}"
+                    )
+                if pid not in allowed_cloud:
+                    raise ValueError(f"unknown cloud provider {pid!r} in pool {cap!r}")
+                if pid in seen:
+                    raise ValueError(
+                        f"duplicate provider {pid!r} in cloud pool {cap!r}"
+                    )
+                seen.add(pid)
+                cleaned.append(pid)
+            if cap in local_only and cleaned:
+                raise ValueError(
+                    f"local-only capability {cap!r} cannot have cloud providers"
+                )
+            merged[cap] = tuple(cleaned)
+        return merged
 
     @property
     def is_production(self) -> bool:

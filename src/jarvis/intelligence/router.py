@@ -43,6 +43,7 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from jarvis.config import Settings
 from jarvis.core.event_bus import EventBus
@@ -56,8 +57,8 @@ from jarvis.intelligence.cloud_payload import (
     validate_cloud_dispatch,
     validate_serialized_cloud_body,
 )
-from jarvis.intelligence.consent import ConsentManager
-from jarvis.intelligence.prompts import JARVIS_SYSTEM_PROMPT
+from jarvis.intelligence.consent import ConsentManager, ConsentValidationError
+from jarvis.intelligence.prompts import JARVIS_SYSTEM_PROMPT, SYSTEM_PROMPT_VERSION
 from jarvis.intelligence.providers.base import (
     ChatRequest,
     ChatResponse,
@@ -78,6 +79,7 @@ from jarvis.intelligence.providers.errors import (
     ProviderTimeout,
     ProviderUnavailable,
 )
+from jarvis.intelligence.providers.health import TaskCapability
 from jarvis.intelligence.providers.registry import ProviderRegistry
 from jarvis.monitoring.logging import get_logger
 from jarvis.security.audit import AuditService
@@ -89,6 +91,7 @@ _LOCAL_ALIASES = {"local": "ollama"}
 _CLOUD_ALIASES = {"cloud": "groq"}
 _RETRYABLE_ERRORS = (ProviderTimeout, ProviderUnavailable, ProviderRateLimited)
 _ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool"})
+_LOCAL_ONLY_CAPABILITIES = frozenset({TaskCapability.PRIVATE, TaskCapability.TOOL_LOOP})
 
 
 class RoutingError(JarvisError):
@@ -158,6 +161,7 @@ class LLMRouter:
         kill_switch: KillSwitchService | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        fast_path: Any | None = None,
     ) -> None:
         self._settings = settings
         self._providers = providers
@@ -168,14 +172,13 @@ class LLMRouter:
         self._kill_switch = kill_switch
         self._clock = clock
         self._sleep = sleep
+        self._fast_path = fast_path
 
         # Bound once so tests can tune them without mutating frozen Settings.
         self._max_retries = int(settings.routing_max_retries)
         self._budget = float(settings.routing_budget_seconds)
         self._backoff_base = float(settings.routing_backoff_base_seconds)
-        self._backoff_max = float(
-            getattr(settings, "routing_backoff_max_seconds", 8.0)
-        )
+        self._backoff_max = float(getattr(settings, "routing_backoff_max_seconds", 8.0))
         self._hard_down_ttl = float(settings.health_hard_down_ttl_seconds)
 
     # -- Public API -------------------------------------------------------------
@@ -186,6 +189,7 @@ class LLMRouter:
         *,
         provider: str | None = None,
         model: str | None = None,
+        capability: TaskCapability = TaskCapability.GENERAL,
     ) -> RouteOutcome:
         """Route one non-streaming chat request.
 
@@ -193,6 +197,8 @@ class LLMRouter:
         router attempts Ollama first and may propose a consent-gated cloud
         fallback. Cancellation propagates unchanged and never falls back.
         """
+        if not isinstance(capability, TaskCapability):
+            raise ProviderInvalidRequest(f"invalid task capability: {capability!r}")
         if not request.request_id:
             raise ProviderInvalidRequest("chat request requires a request_id")
         self._validate_messages(request)
@@ -201,10 +207,20 @@ class LLMRouter:
         deadline = self._clock() + self._budget
         explicit = self._normalize_provider(provider)
         if explicit is not None:
+            selected = self._providers.get(explicit)
+            if (
+                capability in _LOCAL_ONLY_CAPABILITIES
+                and self._privacy(selected) is PrivacyLevel.CLOUD
+            ):
+                raise RoutingError(
+                    f"cloud provider {explicit!r} is prohibited for {capability.value} requests"
+                )
             return await self._route_explicit(
                 explicit, request, model=model, deadline=deadline
             )
-        return await self._route_local_first(request, model=model, deadline=deadline)
+        return await self._route_local_first(
+            request, model=model, deadline=deadline, capability=capability
+        )
 
     async def stream_chat(
         self,
@@ -212,6 +228,7 @@ class LLMRouter:
         *,
         provider: str | None = None,
         model: str | None = None,
+        capability: TaskCapability = TaskCapability.GENERAL,
     ) -> AsyncIterator[
         StreamRouted | StreamStart | Token | StreamDone | StreamError | StreamCancelled
     ]:
@@ -231,6 +248,8 @@ class LLMRouter:
         request, kill switch, no provider). Cancellation propagates as
         ``asyncio.CancelledError`` and closes the provider stream.
         """
+        if not isinstance(capability, TaskCapability):
+            raise ProviderInvalidRequest(f"invalid task capability: {capability!r}")
         self.validate_request(request)
         self._ensure_network_allowed()
 
@@ -238,6 +257,13 @@ class LLMRouter:
         explicit = self._normalize_provider(provider)
         if explicit is not None:
             selected = self._providers.get(explicit)
+            if (
+                capability in _LOCAL_ONLY_CAPABILITIES
+                and self._privacy(selected) is PrivacyLevel.CLOUD
+            ):
+                raise RoutingError(
+                    f"cloud provider {explicit!r} is prohibited for {capability.value} requests"
+                )
             if self._privacy(selected) is PrivacyLevel.CLOUD:
                 dispatch = await self._prepare_cloud_dispatch(
                     request,
@@ -262,9 +288,59 @@ class LLMRouter:
             return
 
         async for event in self._stream_local_first(
-            request, model=model, deadline=deadline
+            request, model=model, deadline=deadline, capability=capability
         ):
             yield event
+
+    def cloud_pool_for(self, capability: TaskCapability) -> tuple[str, ...]:
+        """Return configured cloud fallback providers for ``capability``."""
+        if not isinstance(capability, TaskCapability):
+            raise ProviderInvalidRequest(f"invalid task capability: {capability!r}")
+        if capability in _LOCAL_ONLY_CAPABILITIES:
+            return ()
+        pools = getattr(self._settings, "cloud_capability_pools", {})
+        return tuple(pools.get(capability.value, ()))
+
+    def select_cloud_candidates(
+        self, capability: TaskCapability = TaskCapability.GENERAL
+    ) -> list[str]:
+        """Return eligible cloud providers ordered by health then pool priority."""
+        if self._fast_path is not None:
+            return self._fast_path.select_cloud_candidates(capability)
+        if not isinstance(capability, TaskCapability):
+            raise ProviderInvalidRequest(f"invalid task capability: {capability!r}")
+        if capability in _LOCAL_ONLY_CAPABILITIES:
+            return []
+        if not getattr(self._settings, "cloud_fallback_enabled", True):
+            return []
+        registered = set(self._providers.ids)
+        eligible: list[str] = []
+        for pid in self.cloud_pool_for(capability):
+            if pid not in registered:
+                continue
+            provider = self._providers.get(pid)
+            if self._privacy(provider) is not PrivacyLevel.CLOUD:
+                continue
+            if not provider.is_configured():
+                continue
+            eligible.append(pid)
+        return self._providers.health_tracker.rank_candidates(eligible)
+
+    def _no_cloud_candidate_error(self, capability: TaskCapability) -> Exception:
+        registered = set(self._providers.ids)
+        pool_providers = [
+            self._providers.get(pid)
+            for pid in self.cloud_pool_for(capability)
+            if pid in registered
+            and self._privacy(self._providers.get(pid)) is PrivacyLevel.CLOUD
+        ]
+        if pool_providers and not any(p.is_configured() for p in pool_providers):
+            return ProviderUnavailable(
+                "cloud fallback unavailable: no configured cloud provider"
+            )
+        return NoAvailableProviderError(
+            "local provider unavailable and no eligible cloud provider is available"
+        )
 
     def validate_request(self, request: ChatRequest) -> None:
         """Validate a request before any dispatch (shared with ChatService)."""
@@ -275,6 +351,8 @@ class LLMRouter:
     # -- Provider selection -------------------------------------------------------
 
     def _normalize_provider(self, provider: str | None) -> str | None:
+        if self._fast_path is not None:
+            return self._fast_path.normalize_provider(provider)
         if provider is None:
             return None
         name = provider.strip().lower()
@@ -286,6 +364,8 @@ class LLMRouter:
         return name
 
     def _local_provider(self) -> tuple[str, LLMProvider] | None:
+        if self._fast_path is not None:
+            return self._fast_path.resolve_local_route()
         if "ollama" in self._providers.ids:
             return "ollama", self._providers.get("ollama")
         for provider_id in self._providers.ids:
@@ -331,6 +411,7 @@ class LLMRouter:
         *,
         model: str | None,
         deadline: float,
+        capability: TaskCapability = TaskCapability.GENERAL,
     ) -> RouteOutcome:
         local = self._local_provider()
         local_request = self._with_model(request, model)
@@ -352,18 +433,31 @@ class LLMRouter:
                 except KillSwitchActiveError:
                     raise  # never fall back while the kill switch is active
                 except ProviderError as local_error:
+                    if capability in _LOCAL_ONLY_CAPABILITIES:
+                        raise NoAvailableProviderError(
+                            f"local provider unavailable for {capability.value} request (cloud fallback prohibited)"
+                        ) from local_error
                     return await self._fallback(
                         request,
                         reason=str(local_error),
                         model=model,
                         deadline=deadline,
+                        capability=capability,
                     )
             reason = "local provider recently refused connections"
         else:
             reason = "no local provider is registered"
 
+        if capability in _LOCAL_ONLY_CAPABILITIES:
+            raise NoAvailableProviderError(
+                f"local provider unavailable for {capability.value} request (cloud fallback prohibited)"
+            )
         return await self._fallback(
-            request, reason=reason, model=model, deadline=deadline
+            request,
+            reason=reason,
+            model=model,
+            deadline=deadline,
+            capability=capability,
         )
 
     async def _stream_local_first(
@@ -372,6 +466,7 @@ class LLMRouter:
         *,
         model: str | None,
         deadline: float,
+        capability: TaskCapability = TaskCapability.GENERAL,
     ) -> AsyncIterator[
         StreamRouted | StreamStart | Token | StreamDone | StreamError | StreamCancelled
     ]:
@@ -391,9 +486,7 @@ class LLMRouter:
             )
             routed = False
             try:
-                async for event in self._stream_dispatch(
-                    dispatch, deadline=deadline
-                ):
+                async for event in self._stream_dispatch(dispatch, deadline=deadline):
                     if not routed:
                         if not isinstance(event, StreamStart):
                             raise ProviderResponseError(
@@ -420,16 +513,15 @@ class LLMRouter:
         else:
             reason = "no local provider is registered"
 
-        cloud = self._cloud_provider()
-        if cloud is None:
+        if capability in _LOCAL_ONLY_CAPABILITIES:
             raise NoAvailableProviderError(
-                "local provider unavailable and no cloud provider is registered"
+                f"local provider unavailable for {capability.value} request (cloud fallback prohibited)"
             )
-        provider_id, provider = cloud
-        if not provider.is_configured():
-            raise ProviderUnavailable(
-                "cloud fallback unavailable: Groq is not configured"
-            )
+
+        candidates = self.select_cloud_candidates(capability)
+        if not candidates:
+            raise self._no_cloud_candidate_error(capability)
+        provider_id = candidates[0]
         dispatch = await self._prepare_cloud_dispatch(
             request,
             model_override=model,
@@ -496,6 +588,7 @@ class LLMRouter:
             if dispatch.request.timeout is not None:
                 attempt_timeout = min(attempt_timeout, dispatch.request.timeout)
 
+            attempt_start = self._clock()
             generator = provider.stream(dispatch.request)
             saw_start = False
             error: ProviderError | None = None
@@ -510,12 +603,16 @@ class LLMRouter:
                             )
                     except StopAsyncIteration:
                         if saw_start:
+                            incomplete = ProviderResponseError(
+                                f"{dispatch.provider_id} stream ended "
+                                "without a terminal event"
+                            )
+                            self._providers.health_tracker.record_failure(
+                                dispatch.provider_id, incomplete
+                            )
                             yield StreamError(
                                 request_id=dispatch.request.request_id,
-                                error=ProviderResponseError(
-                                    f"{dispatch.provider_id} stream ended "
-                                    "without a terminal event"
-                                ),
+                                error=incomplete,
                             )
                             return
                         error = ProviderResponseError(
@@ -548,6 +645,9 @@ class LLMRouter:
                             "stream event"
                         )
                         if saw_start:
+                            self._providers.health_tracker.record_failure(
+                                dispatch.provider_id, violation
+                            )
                             yield StreamError(
                                 request_id=dispatch.request.request_id,
                                 error=violation,
@@ -561,6 +661,9 @@ class LLMRouter:
                             f"{dispatch.provider_id} stream request ID mismatch"
                         )
                         if saw_start:
+                            self._providers.health_tracker.record_failure(
+                                dispatch.provider_id, violation
+                            )
                             yield StreamError(
                                 request_id=dispatch.request.request_id,
                                 error=violation,
@@ -583,9 +686,23 @@ class LLMRouter:
                         )
                         break
 
-                    yield event
-                    if isinstance(event, (StreamDone, StreamError, StreamCancelled)):
+                    if isinstance(event, StreamDone):
+                        latency_ms = max(0.0, (self._clock() - attempt_start) * 1000.0)
+                        self._providers.health_tracker.record_success(
+                            dispatch.provider_id, latency_ms
+                        )
+                        yield event
                         return
+                    if isinstance(event, StreamError):
+                        self._providers.health_tracker.record_failure(
+                            dispatch.provider_id, event.error
+                        )
+                        yield event
+                        return
+                    if isinstance(event, StreamCancelled):
+                        yield event
+                        return
+                    yield event
             finally:
                 await generator.aclose()
 
@@ -596,6 +713,9 @@ class LLMRouter:
                 failure = error or ProviderResponseError(
                     f"{dispatch.provider_id} stream failed after starting"
                 )
+                self._providers.health_tracker.record_failure(
+                    dispatch.provider_id, failure
+                )
                 await self._audit_failure(
                     dispatch.provider_id,
                     dispatch.request.request_id,
@@ -605,8 +725,13 @@ class LLMRouter:
                 raise failure
 
             assert error is not None
+            self._providers.health_tracker.record_failure(dispatch.provider_id, error)
             await self._refresh_health_safely(dispatch.provider_id)
-            if not isinstance(error, _RETRYABLE_ERRORS) or retries >= self._max_retries:
+            if (
+                dispatch.expected_privacy is PrivacyLevel.CLOUD
+                or not isinstance(error, _RETRYABLE_ERRORS)
+                or retries >= self._max_retries
+            ):
                 await self._audit_failure(
                     dispatch.provider_id, dispatch.request.request_id, error, retries
                 )
@@ -634,17 +759,12 @@ class LLMRouter:
         reason: str,
         model: str | None,
         deadline: float,
+        capability: TaskCapability = TaskCapability.GENERAL,
     ) -> RouteOutcome:
-        cloud = self._cloud_provider()
-        if cloud is None:
-            raise NoAvailableProviderError(
-                "local provider unavailable and no cloud provider is registered"
-            )
-        provider_id, provider = cloud
-        if not provider.is_configured():
-            raise ProviderUnavailable(
-                "cloud fallback unavailable: Groq is not configured"
-            )
+        candidates = self.select_cloud_candidates(capability)
+        if not candidates:
+            raise self._no_cloud_candidate_error(capability)
+        provider_id = candidates[0]
         return await self._route_cloud(
             request,
             model_override=model,
@@ -709,9 +829,7 @@ class LLMRouter:
         if provider is None:
             raise NoAvailableProviderError("cloud provider is not registered")
         if self._privacy(provider) is not PrivacyLevel.CLOUD:
-            raise RoutingError(
-                f"provider {provider_id!r} is not a cloud provider"
-            )
+            raise RoutingError(f"provider {provider_id!r} is not a cloud provider")
 
         self._ensure_network_allowed()
         payload = build_cloud_payload(
@@ -724,6 +842,12 @@ class LLMRouter:
             provider, preview_request, expected_privacy=PrivacyLevel.CLOUD
         )
 
+        default_model = getattr(self._settings, "groq_model", "")
+        resolved_model = payload.model or default_model
+        consent_ttl = float(getattr(self._settings, "cloud_consent_ttl_seconds", 60.0))
+        expires_at = self._clock() + max(0.0, consent_ttl)
+        monotonic_deadline = time.monotonic() + max(0.0, consent_ttl)
+
         proposal = CloudFallbackProposed(
             request_id=request.request_id,
             reason=reason[:300],
@@ -732,6 +856,10 @@ class LLMRouter:
             payload_preview=payload.preview(),
             payload_fingerprint=payload.fingerprint,
             scope=payload.scope_description,
+            expires_at=expires_at,
+            ttl_seconds=consent_ttl,
+            one_time=True,
+            monotonic_deadline=monotonic_deadline,
         )
         await self._bus.publish(proposal)
 
@@ -739,6 +867,10 @@ class LLMRouter:
             request_id=request.request_id,
             proposal=proposal,
             payload=payload,
+            provider=provider_id,
+            model=resolved_model,
+            prompt_version=SYSTEM_PROMPT_VERSION,
+            ttl_seconds=consent_ttl,
         )
         await self._audit(
             "cloud_consent",
@@ -812,9 +944,9 @@ class LLMRouter:
                 approved_system_prompt=JARVIS_SYSTEM_PROMPT,
                 original_request=request,
             )
-            if [
-                (message.role, message.content) for message in candidate.messages
-            ] != [(message.role, message.content) for message in verified.messages]:
+            if [(message.role, message.content) for message in candidate.messages] != [
+                (message.role, message.content) for message in verified.messages
+            ]:
                 raise PayloadValidationError(
                     "cloud dispatch messages changed after validation"
                 )
@@ -831,6 +963,40 @@ class LLMRouter:
                 default_model=default_model,
                 stream=stream,
             )
+            try:
+                self._consent.consume(
+                    request_id=decision.request_id,
+                    fingerprint=decision.fingerprint,
+                    provider=provider_id,
+                    model=resolved_model,
+                    prompt_version=SYSTEM_PROMPT_VERSION,
+                    user_id=self._consent.default_user_id,
+                    device_id=self._consent.default_device_id,
+                )
+            except ConsentValidationError as exc:
+                if self._audit_service is not None:
+                    self._audit_service.record(
+                        "cloud_consent_consume",
+                        result="rejected",
+                        detail={
+                            "request_id": request.request_id,
+                            "provider": provider_id,
+                            "reason": type(exc).__name__,
+                        },
+                    )
+                raise CloudConsentDeniedError(str(exc)) from exc
+            if self._audit_service is not None:
+                self._audit_service.record(
+                    "cloud_consent_consume",
+                    result="consumed",
+                    approved_by=decision.decided_by,
+                    detail={
+                        "request_id": request.request_id,
+                        "provider": provider_id,
+                        "model": resolved_model,
+                        "prompt_version": SYSTEM_PROMPT_VERSION,
+                    },
+                )
 
         return _StreamDispatch(
             provider_id=provider_id,
@@ -873,6 +1039,7 @@ class LLMRouter:
             if request.timeout is not None:
                 attempt_timeout = min(attempt_timeout, request.timeout)
 
+            attempt_start = self._clock()
             try:
                 response = await asyncio.wait_for(
                     provider.chat(request), timeout=attempt_timeout
@@ -883,13 +1050,18 @@ class LLMRouter:
                 error: ProviderError = ProviderTimeout(
                     f"{provider_id} request timed out"
                 )
+                self._providers.health_tracker.record_failure(provider_id, error)
             except ProviderError as exc:
                 error = exc
+                self._providers.health_tracker.record_failure(provider_id, error)
             except Exception as exc:  # noqa: BLE001 - classify, never leak vendor detail
                 error = ProviderUnavailable(
                     f"{provider_id} request failed ({type(exc).__name__})"
                 )
+                self._providers.health_tracker.record_failure(provider_id, error)
             else:
+                latency_ms = max(0.0, (self._clock() - attempt_start) * 1000.0)
+                self._providers.health_tracker.record_success(provider_id, latency_ms)
                 await self._audit(
                     "llm_route",
                     result="ok",
@@ -914,7 +1086,9 @@ class LLMRouter:
             # Actual failures trigger a health refresh (best effort).
             await self._refresh_health_safely(provider_id)
 
-            if not isinstance(error, _RETRYABLE_ERRORS):
+            if expected_privacy is PrivacyLevel.CLOUD or not isinstance(
+                error, _RETRYABLE_ERRORS
+            ):
                 await self._audit_failure(
                     provider_id, request.request_id, error, retries
                 )
@@ -968,17 +1142,23 @@ class LLMRouter:
         *,
         expected_privacy: PrivacyLevel,
     ) -> None:
-        capabilities = getattr(provider, "capabilities", None)
-        if capabilities is None:
-            raise RoutingError(f"provider {provider.id!r} has no capabilities")
-        if self._privacy(provider) is not expected_privacy:
+        if self._fast_path is not None:
+            meta = self._fast_path.get_provider_metadata(provider.id)
+            capabilities = meta.capabilities
+            privacy = meta.privacy
+            configured = meta.configured
+        else:
+            capabilities = getattr(provider, "capabilities", None)
+            if capabilities is None:
+                raise RoutingError(f"provider {provider.id!r} has no capabilities")
+            privacy = self._privacy(provider)
+            configured = bool(provider.is_configured())
+        if privacy is not expected_privacy:
             raise RoutingError(
                 f"provider {provider.id!r} privacy does not match the selected route"
             )
-        if not provider.is_configured():
-            raise ProviderUnavailable(
-                f"provider {provider.id!r} is not configured"
-            )
+        if not configured:
+            raise ProviderUnavailable(f"provider {provider.id!r} is not configured")
         if any(message.role == "tool" for message in request.messages):
             if not capabilities.tools:
                 raise ProviderInvalidRequest(

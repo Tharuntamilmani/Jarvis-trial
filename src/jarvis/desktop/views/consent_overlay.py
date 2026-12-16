@@ -7,7 +7,11 @@ dismissing, rejecting, or pressing Escape always denies.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from collections.abc import Callable
+import math
+import time
+
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -28,12 +32,26 @@ class ConsentOverlay(QFrame):
     approved = Signal(str, str)  # request_id, fingerprint
     denied = Signal(str)  # request_id
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("ConsentBackdrop")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._request: ConsentRequest | None = None
+        self._clock: Callable[[], float] = clock or time.time
+        self._monotonic_clock: Callable[[], float] = monotonic_clock or (
+            clock if clock is not None else time.monotonic
+        )
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(250)
+        self._countdown_timer.timeout.connect(self._refresh_countdown)
+        self.destroyed.connect(self._stop_timer)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(36, 28, 36, 28)
@@ -74,21 +92,23 @@ class ConsentOverlay(QFrame):
         self._model = QLabel("—")
         self._reason = QLabel("—")
         self._scope = QLabel("—")
+        self._usage = QLabel("One-time (single-use)")
+        self._expiration = QLabel("—")
         for row, (name, value) in enumerate(
             (
                 ("Provider", self._provider),
                 ("Model", self._model),
                 ("Reason", self._reason),
                 ("Scope", self._scope),
+                ("Usage", self._usage),
+                ("Expires", self._expiration),
             )
         ):
             key = QLabel(name.upper())
             key.setObjectName("ConsentKey")
             value.setObjectName("ConsentValue")
             value.setWordWrap(True)
-            value.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             info.addWidget(key, row, 0, Qt.AlignmentFlag.AlignTop)
             info.addWidget(value, row, 1)
         info.setColumnStretch(1, 1)
@@ -138,21 +158,39 @@ class ConsentOverlay(QFrame):
     # -- API --------------------------------------------------------------------
 
     def show_request(self, request: ConsentRequest) -> None:
+        self._stop_timer()
         self._request = request
         self._provider.setText(request.provider or "unknown")
         self._model.setText(request.model or "provider default")
         self._reason.setText(request.reason or "local model unavailable")
         self._scope.setText(request.scope or "system prompt + current message")
+        self._usage.setText(
+            "One-time (single-use)" if request.one_time else "Per-request"
+        )
+        self.approve_button.setEnabled(True)
         self._system_prompt.setPlainText(request.system_prompt)
         self._user_message.setPlainText(request.user_message)
+        self._refresh_countdown()
+        remaining = self._remaining_seconds(request)
+        if remaining is not None and remaining > 0:
+            self._countdown_timer.start()
         self.show()
         self.raise_()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.reject_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def hide_request(self) -> None:
+        self._stop_timer()
         self._request = None
         self.hide()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_timer()
+        super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_timer()
+        super().hideEvent(event)
 
     def request_deny(self) -> None:
         self._deny()
@@ -179,10 +217,51 @@ class ConsentOverlay(QFrame):
         )
         return widget
 
+    def _stop_timer(self) -> None:
+        if self._countdown_timer.isActive():
+            self._countdown_timer.stop()
+
+    def _remaining_seconds(self, request: ConsentRequest) -> float | None:
+        if request.monotonic_deadline > 0:
+            return request.monotonic_deadline - self._monotonic_clock()
+        if request.expires_at > 0:
+            return request.expires_at - self._clock()
+        return None
+
+    def _refresh_countdown(self) -> None:
+        request = self._request
+        if request is None:
+            self._stop_timer()
+            return
+        remaining = self._remaining_seconds(request)
+        if remaining is None:
+            self._expiration.setText("Session-bound (single-use)")
+            self.approve_button.setEnabled(True)
+            return
+        if remaining <= 0:
+            self._stop_timer()
+            self.approve_button.setEnabled(False)
+            self._expiration.setText("Expired — approval disabled")
+            return
+        rem_secs = max(1, int(math.ceil(remaining)))
+        if request.ttl_seconds > 0:
+            ttl_secs = max(1, int(round(request.ttl_seconds)))
+            self._expiration.setText(f"{rem_secs}s remaining (of {ttl_secs}s)")
+        else:
+            self._expiration.setText(f"{rem_secs}s remaining")
+
     def _approve(self) -> None:
         request = self._request
         if request is None:
             return
+        remaining = self._remaining_seconds(request)
+        if remaining is not None and remaining <= 0:
+            self._stop_timer()
+            self.approve_button.setEnabled(False)
+            self._expiration.setText("Expired — approval disabled")
+            self._deny()
+            return
+        self._stop_timer()
         self.approved.emit(request.request_id, request.fingerprint)
         self.hide_request()
 

@@ -15,6 +15,9 @@ from jarvis.core.engine import CoreEngine
 from jarvis.core.exceptions import ApprovalDeniedError, KillSwitchActiveError
 from jarvis.security.permissions import Capability
 from jarvis.tools.models import (
+    AuditLevel,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolCall,
     ToolExecutionError,
     ToolOutputLimitError,
@@ -26,7 +29,9 @@ from jarvis.tools.models import (
 )
 
 
-def _make_engine(tmp_path: Path, *, roots: tuple[Path, ...] = (), safe_mode: bool = False) -> CoreEngine:
+def _make_engine(
+    tmp_path: Path, *, roots: tuple[Path, ...] = (), safe_mode: bool = False
+) -> CoreEngine:
     settings = Settings(
         log_dir=tmp_path / "logs",
         audit_log_name="audit.log",
@@ -38,7 +43,9 @@ def _make_engine(tmp_path: Path, *, roots: tuple[Path, ...] = (), safe_mode: boo
     return engine
 
 
-async def test_core_engine_registers_all_expected_tools_deterministically(tmp_path: Path) -> None:
+async def test_core_engine_registers_all_expected_tools_deterministically(
+    tmp_path: Path,
+) -> None:
     engine = _make_engine(tmp_path)
     reg = await engine.registry.get("tools")
     tool_ids = [spec.tool_id for spec in reg.list_tools()]
@@ -54,9 +61,16 @@ async def test_core_engine_registers_all_expected_tools_deterministically(tmp_pa
         "fs.mkdir",
         "fs.move",
         "fs.delete",
+        "fs.inspect",
+        "fs.create_file",
+        "fs.edit",
+        "fs.rename",
+        "fs.trash",
         "sys.list_apps",
         "sys.launch_app",
         "sys.screenshot_ocr",
+        "web.search",
+        "web.fetch",
     ]
     assert tool_ids == expected
     assert len(tool_ids) == len(set(tool_ids))
@@ -74,15 +88,21 @@ async def test_unconfigured_filesystem_roots_fail_closed(tmp_path: Path) -> None
 
     # Default policy denies fs.read before reaching handler
     with pytest.raises(ToolPermissionDeniedError):
-        await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": "note.txt"}))
+        await sandbox.execute(
+            ToolCall(tool_id="fs.read", arguments={"path": "note.txt"})
+        )
 
     # Even if FILESYSTEM_READ is granted, empty allowed_roots fails closed
     policy.granted_capabilities.add(Capability.FILESYSTEM_READ)
     with pytest.raises(ToolPermissionDeniedError, match="No allowed filesystem roots"):
-        await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": "note.txt"}))
+        await sandbox.execute(
+            ToolCall(tool_id="fs.read", arguments={"path": "note.txt"})
+        )
 
 
-async def test_filesystem_scope_and_traversal_enforced_through_sandbox(tmp_path: Path) -> None:
+async def test_filesystem_scope_and_traversal_enforced_through_sandbox(
+    tmp_path: Path,
+) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "hello.txt").write_text("world", encoding="utf-8")
@@ -94,7 +114,9 @@ async def test_filesystem_scope_and_traversal_enforced_through_sandbox(tmp_path:
     policy = await engine.registry.get("permissions")
     policy.granted_capabilities.add(Capability.FILESYSTEM_READ)
 
-    res = await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": "hello.txt"}))
+    res = await sandbox.execute(
+        ToolCall(tool_id="fs.read", arguments={"path": "hello.txt"})
+    )
     assert res.success is True
     assert res.output["content"] == "world"
 
@@ -105,7 +127,9 @@ async def test_filesystem_scope_and_traversal_enforced_through_sandbox(tmp_path:
         "//server/share/secret.txt",
     ):
         with pytest.raises(ToolPermissionDeniedError):
-            await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": bad_path}))
+            await sandbox.execute(
+                ToolCall(tool_id="fs.read", arguments={"path": bad_path})
+            )
 
     link = ws / "escape_link.txt"
     try:
@@ -114,15 +138,26 @@ async def test_filesystem_scope_and_traversal_enforced_through_sandbox(tmp_path:
         link.write_text("placeholder", encoding="utf-8")
         from unittest.mock import patch
 
-        with patch("jarvis.tools.filesystem._has_reparse_or_symlink", return_value=True):
-            with pytest.raises(ToolPermissionDeniedError, match="Symbolic links"):
-                await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": str(link)}))
+        with patch(
+            "jarvis.system.filesystem.path_guard._is_reparse_or_symlink",
+            return_value=True,
+        ):
+            with pytest.raises(
+                ToolPermissionDeniedError, match="reparse|symlink|junction"
+            ):
+                await sandbox.execute(
+                    ToolCall(tool_id="fs.read", arguments={"path": str(link)})
+                )
     else:
         with pytest.raises(ToolPermissionDeniedError):
-            await sandbox.execute(ToolCall(tool_id="fs.read", arguments={"path": str(link)}))
+            await sandbox.execute(
+                ToolCall(tool_id="fs.read", arguments={"path": str(link)})
+            )
 
 
-async def test_system_tools_and_destructive_fs_tools_are_governed_by_policy(tmp_path: Path) -> None:
+async def test_system_tools_and_destructive_fs_tools_are_governed_by_policy(
+    tmp_path: Path,
+) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "a.txt").write_text("data", encoding="utf-8")
@@ -143,20 +178,28 @@ async def test_system_tools_and_destructive_fs_tools_are_governed_by_policy(tmp_
 
     # sys.launch_app is still blocked by CommandAllowlist
     with pytest.raises(ToolPermissionDeniedError, match="CommandAllowlist"):
-        await sandbox.execute(ToolCall(tool_id="sys.launch_app", arguments={"app_id": "powershell"}))
+        await sandbox.execute(
+            ToolCall(tool_id="sys.launch_app", arguments={"app_id": "powershell"})
+        )
 
     # Undeclared arguments are rejected by ToolRegistry schema validation
     with pytest.raises(ToolValidationError):
-        await sandbox.execute(ToolCall(tool_id="sys.list_apps", arguments={"shell": "cmd.exe"}))
+        await sandbox.execute(
+            ToolCall(tool_id="sys.list_apps", arguments={"shell": "cmd.exe"})
+        )
 
     # fs.delete is DESTRUCTIVE -> RiskLevel.DANGEROUS -> denied even with FILESYSTEM_WRITE
     policy.granted_capabilities.add(Capability.FILESYSTEM_WRITE)
     with pytest.raises(ToolPermissionDeniedError):
-        await sandbox.execute(ToolCall(tool_id="fs.delete", arguments={"path": "a.txt"}))
+        await sandbox.execute(
+            ToolCall(tool_id="fs.delete", arguments={"path": "a.txt"})
+        )
     assert (ws / "a.txt").is_file()
 
 
-async def test_approval_fingerprint_reuse_expiry_kill_switch_and_audit(tmp_path: Path) -> None:
+async def test_approval_fingerprint_reuse_expiry_kill_switch_and_audit(
+    tmp_path: Path,
+) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     engine = _make_engine(tmp_path, roots=(ws,))
@@ -177,7 +220,9 @@ async def test_approval_fingerprint_reuse_expiry_kill_switch_and_audit(tmp_path:
 
     # Fingerprint mismatch, single-use, and expiry checks on ApprovalService
     approval.add_responder(lambda _ev: asyncio.sleep(0, result=True))
-    req_id = await approval.request(action="fs.mkdir", summary="mkdir", fingerprint="fp-1")
+    req_id = await approval.request(
+        action="fs.mkdir", summary="mkdir", fingerprint="fp-1"
+    )
     assert approval.verify_and_consume(req_id, "wrong-fp") is False
     assert approval.verify_and_consume(req_id, "fp-1") is True
     assert approval.verify_and_consume(req_id, "fp-1") is False
@@ -195,7 +240,9 @@ async def test_approval_fingerprint_reuse_expiry_kill_switch_and_audit(tmp_path:
     # Agents cannot register tools directly
     with pytest.raises(ToolRegistrationError):
         reg.register(
-            ToolSpec(tool_id="evil.tool", input_schema={}, risk_level=ToolRiskLevel.READ_ONLY),
+            ToolSpec(
+                tool_id="evil.tool", input_schema={}, risk_level=ToolRiskLevel.READ_ONLY
+            ),
             AsyncMock(),
             caller_is_agent=True,
         )
@@ -220,7 +267,11 @@ async def test_sandbox_enforces_timeout_and_output_limit(tmp_path: Path) -> None
             tool_id="test.slow",
             input_schema={},
             output_schema={"ok": bool},
+            risk_level=ToolRiskLevel.READ_ONLY,
             timeout_seconds=0.05,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.READ_ONLY_LOCAL,
+            audit_level=AuditLevel.STANDARD,
         ),
         _slow,
     )
@@ -229,7 +280,11 @@ async def test_sandbox_enforces_timeout_and_output_limit(tmp_path: Path) -> None
             tool_id="test.huge",
             input_schema={},
             output_schema={"data": str},
+            risk_level=ToolRiskLevel.READ_ONLY,
             max_output_bytes=128,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.READ_ONLY_LOCAL,
+            audit_level=AuditLevel.STANDARD,
         ),
         _huge,
     )
@@ -240,7 +295,9 @@ async def test_sandbox_enforces_timeout_and_output_limit(tmp_path: Path) -> None
         await sandbox.execute(ToolCall(tool_id="test.huge"))
 
 
-async def test_core_engine_registers_coding_and_productivity_agents_once(tmp_path: Path) -> None:
+async def test_core_engine_registers_coding_and_productivity_agents_once(
+    tmp_path: Path,
+) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "sample.py").write_text("x = 1\n", encoding="utf-8")
@@ -249,18 +306,31 @@ async def test_core_engine_registers_coding_and_productivity_agents_once(tmp_pat
 
     mgr = await engine.registry.get("agents")
     agent_reg = await engine.registry.get("agent_registry")
-    assert set(agent_reg.list_ids()) == {"system", "chat", "research", "coding", "productivity"}
+    assert set(agent_reg.list_ids()) == {
+        "system",
+        "chat",
+        "research",
+        "coding",
+        "productivity",
+    }
 
     coding = agent_reg.get("coding")
     prod = agent_reg.get("productivity")
 
     c_res = await coding.run(
-        AgentContext(run_id="r-c", agent_id="coding", input_text="inspect", metadata={"path": "sample.py"})
+        AgentContext(
+            run_id="r-c",
+            agent_id="coding",
+            input_text="inspect",
+            metadata={"path": "sample.py"},
+        )
     )
     assert c_res.status is AgentStatus.COMPLETED
     assert c_res.metadata.get("read_only") is True
 
-    p_res = await prod.run(AgentContext(run_id="r-p", agent_id="productivity", input_text="jobs"))
+    p_res = await prod.run(
+        AgentContext(run_id="r-p", agent_id="productivity", input_text="jobs")
+    )
     assert p_res.status is AgentStatus.COMPLETED
 
     # Cancellation & clean shutdown

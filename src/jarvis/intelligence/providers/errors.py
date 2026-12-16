@@ -45,9 +45,20 @@ class ProviderRateLimited(ProviderError):
     :func:`normalize_retry_after`.
     """
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after: float | None = None,
+        *,
+        rate_limit_headers: dict[str, str] | None = None,
+        quota_message: str = "",
+    ) -> None:
         super().__init__(message)
         self.retry_after = normalize_retry_after(retry_after)
+        self.rate_limit_headers: dict[str, str] | None = (
+            dict(rate_limit_headers) if rate_limit_headers is not None else None
+        )
+        self.quota_message = quota_message
 
 
 class ProviderAuthError(ProviderError):

@@ -16,8 +16,12 @@ from jarvis.core.event_bus import EventBus
 from jarvis.core.events import ProviderHealthChanged
 from jarvis.intelligence.providers.base import LLMProvider, ProviderHealth
 from jarvis.intelligence.providers.errors import ProviderError
+from jarvis.intelligence.providers.gemini_provider import GeminiProvider
 from jarvis.intelligence.providers.groq_provider import GroqProvider
+from jarvis.intelligence.providers.health import ProviderHealthTracker
+from jarvis.intelligence.providers.mistral_provider import MistralProvider
 from jarvis.intelligence.providers.ollama_provider import OllamaProvider
+from jarvis.intelligence.providers.openrouter_provider import OpenRouterProvider
 from jarvis.monitoring.logging import get_logger
 
 log = get_logger(__name__)
@@ -26,23 +30,49 @@ log = get_logger(__name__)
 class ProviderRegistry:
     """Registered AI providers and their live health."""
 
-    def __init__(self, bus: EventBus) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        health_tracker: ProviderHealthTracker | None = None,
+    ) -> None:
         self._bus = bus
         self._providers: dict[str, LLMProvider] = {}
+        self._version: int = 0
         self._health: dict[str, ProviderHealth] = {}
         self._health_at: dict[str, float] = {}
+        self._health_tracker = health_tracker or ProviderHealthTracker()
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    @property
+    def health_tracker(self) -> ProviderHealthTracker:
+        return self._health_tracker
 
     @classmethod
     def create_default(cls, settings: Settings, bus: EventBus) -> "ProviderRegistry":
-        registry = cls(bus)
+        tracker = ProviderHealthTracker(
+            degraded_latency_ms=settings.cloud_degraded_latency_ms,
+            degraded_error_threshold=settings.cloud_degraded_error_threshold,
+            default_cooldown_seconds=settings.cloud_default_cooldown_seconds,
+            daily_quota_cooldown_seconds=settings.cloud_daily_quota_cooldown_seconds,
+            quota_store_path=settings.log_dir / "provider_cooldowns.json",
+        )
+        registry = cls(bus, health_tracker=tracker)
         registry.register(OllamaProvider(settings))
         registry.register(GroqProvider(settings))
+        registry.register(GeminiProvider(settings))
+        registry.register(OpenRouterProvider(settings))
+        registry.register(MistralProvider(settings))
         return registry
 
     # -- Registration -----------------------------------------------------------
 
     def register(self, provider: LLMProvider) -> None:
         self._providers[provider.id] = provider
+        self._version += 1
 
     def get(self, provider_id: str) -> LLMProvider:
         if provider_id not in self._providers:
@@ -111,11 +141,13 @@ class ProviderRegistry:
 
     def health_snapshot(self) -> dict[str, Any]:
         """Last known health without re-querying (for status UI)."""
+        tracker_snap = self._health_tracker.snapshot()
         return {
             provider_id: {
                 "available": health.available,
                 "detail": health.detail,
                 "privacy": str(provider.capabilities.privacy.value),
+                **tracker_snap.get(provider_id, {}),
             }
             for provider_id, health in self._health.items()
             for provider in [self._providers[provider_id]]

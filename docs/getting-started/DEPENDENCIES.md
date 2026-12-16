@@ -18,7 +18,9 @@ Installed by `python -m pip install -e .`:
 | `asyncpg` | `>=0.29,<1` | Async PostgreSQL driver |
 | `alembic` | `>=1.13,<2` | Database schema migrations |
 | `psycopg2-binary` | `>=2.9,<3` | Sync PostgreSQL driver for Alembic and admin scripts |
-| `httpx` | `>=0.27,<1` | Async HTTP client for Ollama and Groq APIs |
+| `httpx` | `>=0.27,<1` | Async HTTP client for Ollama, Groq, and governed web fetch |
+| `trafilatura` | `>=2.4,<3` | Readable web page text and metadata extraction (`web.fetch`) |
+| `ddgs` | `>=9.16,<10` | Default DuckDuckGo web search client (`web.search`) |
 
 ---
 

@@ -91,7 +91,7 @@ class FloatingWindow(QWidget):
         header.addWidget(expand)
         layout.addLayout(header)
 
-        self.orb = OrbWidget()
+        self.orb = OrbWidget(self)
         self.orb.setFixedSize(136, 136)
         orb_row = QHBoxLayout()
         orb_row.addStretch(1)
@@ -106,13 +106,9 @@ class FloatingWindow(QWidget):
         )
         layout.addWidget(self.state_label)
 
-        self.voice_panel = VoiceControlsPanel(
-            self._state, self._voice, compact=True
-        )
+        self.voice_panel = VoiceControlsPanel(self._state, self._voice, compact=True)
         layout.addWidget(self.voice_panel)
-        self.vision_panel = VisionControlsPanel(
-            self._state, self._vision, compact=True
-        )
+        self.vision_panel = VisionControlsPanel(self._state, self._vision, compact=True)
         layout.addWidget(self.vision_panel)
 
         self.command_input = QLineEdit()
@@ -202,10 +198,11 @@ class FloatingWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(
-                event.globalPosition().toPoint() - self._drag_offset
-            )
+        if (
+            self._drag_offset is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802

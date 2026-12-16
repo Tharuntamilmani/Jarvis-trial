@@ -13,6 +13,7 @@ from jarvis.tools.models import (
     ToolExecutionError,
     ToolOutputLimitError,
     ToolRegistrationError,
+    ToolRiskLevel,
     ToolSpec,
     ToolValidationError,
 )
@@ -31,9 +32,14 @@ def _matches_type(value: Any, expected: type[Any] | tuple[type[Any], ...]) -> bo
 class ToolRegistry:
     """Authoritative registry of JARVIS tools and typed contracts."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, strict_governance: bool = False) -> None:
         self._specs: dict[str, ToolSpec] = {}
         self._handlers: dict[str, ToolHandler] = {}
+        self._strict_governance = bool(strict_governance)
+
+    @property
+    def strict_governance(self) -> bool:
+        return self._strict_governance
 
     def register(
         self,
@@ -50,17 +56,22 @@ class ToolRegistry:
         if not spec.tool_id or not spec.tool_id.strip():
             raise ToolRegistrationError("tool_id must be non-empty")
         if spec.tool_id in self._specs:
+            raise ToolRegistrationError(f"Tool {spec.tool_id!r} is already registered")
+        if not isinstance(spec.risk_level, ToolRiskLevel):
             raise ToolRegistrationError(
-                f"Tool {spec.tool_id!r} is already registered"
+                f"Tool {spec.tool_id!r} must declare a valid ToolRiskLevel"
+            )
+        if self._strict_governance and not spec.is_classified:
+            raise ToolRegistrationError(
+                f"Tool {spec.tool_id!r} lacks explicit v2.0 classification "
+                "(reversibility, sandbox_profile, audit_level)"
             )
         self._specs[spec.tool_id] = spec
         self._handlers[spec.tool_id] = handler
 
     def unregister(self, tool_id: str, *, caller_is_agent: bool = False) -> bool:
         if caller_is_agent:
-            raise ToolRegistrationError(
-                "Agents are not permitted to unregister tools"
-            )
+            raise ToolRegistrationError("Agents are not permitted to unregister tools")
         if tool_id not in self._specs:
             return False
         del self._specs[tool_id]
@@ -117,16 +128,30 @@ class ToolRegistry:
                 raise ToolValidationError(
                     f"Tool {call.tool_id!r} parameter {key!r} has invalid type {type(val).__name__}"
                 )
+            if isinstance(val, str) and len(val) > spec.input_limits.max_string_length:
+                raise ToolValidationError(
+                    f"Tool {call.tool_id!r} parameter {key!r} exceeds max_string_length "
+                    f"({spec.input_limits.max_string_length})"
+                )
+            if isinstance(val, list) and len(val) > spec.input_limits.max_list_items:
+                raise ToolValidationError(
+                    f"Tool {call.tool_id!r} parameter {key!r} exceeds max_list_items "
+                    f"({spec.input_limits.max_list_items})"
+                )
+        encoded_args = json.dumps(
+            call.arguments, ensure_ascii=False, default=str
+        ).encode("utf-8")
+        if len(encoded_args) > spec.input_limits.max_args_bytes:
+            raise ToolValidationError(
+                f"Tool {call.tool_id!r} arguments ({len(encoded_args)} bytes) exceed "
+                f"max_args_bytes ({spec.input_limits.max_args_bytes})"
+            )
         return spec
 
-    def validate_output(
-        self, spec: ToolSpec, output: dict[str, Any]
-    ) -> dict[str, Any]:
+    def validate_output(self, spec: ToolSpec, output: dict[str, Any]) -> dict[str, Any]:
         """Validate tool output contract and enforce max_output_bytes."""
         if not isinstance(output, dict):
-            raise ToolValidationError(
-                f"Tool {spec.tool_id!r} output must be a dict"
-            )
+            raise ToolValidationError(f"Tool {spec.tool_id!r} output must be a dict")
         for key, expected_type in spec.output_schema.items():
             if key not in output:
                 raise ToolValidationError(
