@@ -8,11 +8,20 @@ import os
 from pathlib import Path
 from typing import Any
 
+from jarvis.system.filesystem.models import FilesystemScope
+from jarvis.system.filesystem.operator import SafeFilesystemOperator
+from jarvis.system.filesystem.path_guard import (
+    _is_reparse_or_symlink as _has_reparse_or_symlink,
+    validate_scoped_path,
+)
 from jarvis.tools.models import (
+    AuditLevel,
+    ResourceRequirements,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolCapability,
     ToolExecutionContext,
     ToolExecutionError,
-    ToolPermissionDeniedError,
     ToolRiskLevel,
     ToolSpec,
 )
@@ -29,84 +38,50 @@ class FilesystemConfig:
     max_depth: int = 8
 
 
-def _has_reparse_or_symlink(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    is_junction = getattr(os.path, "isjunction", None)
-    if callable(is_junction) and is_junction(path):
-        return True
-    return False
-
-
-def resolve_safe_path(
-    raw_path: str, allowed_roots: tuple[Path, ...]
-) -> Path:
+def resolve_safe_path(raw_path: str, allowed_roots: tuple[Path, ...]) -> Path:
     """Validate and resolve ``raw_path`` strictly inside ``allowed_roots``."""
-    if not allowed_roots:
-        raise ToolPermissionDeniedError("No allowed filesystem roots configured")
-    clean = raw_path.strip()
-    if not clean or "\x00" in clean:
-        raise ToolPermissionDeniedError("Invalid empty or null-byte path")
-    if clean.startswith("\\\\") or clean.startswith("//"):
-        raise ToolPermissionDeniedError("UNC network paths are prohibited")
-
-    candidate = Path(clean)
-    if ".." in candidate.parts:
-        raise ToolPermissionDeniedError("Parent-directory traversal ('..') is prohibited")
-
-    if not candidate.is_absolute():
-        candidate = allowed_roots[0] / candidate
-
-    # Walk existing segments (including dangling symlinks) to reject symlinks/junctions.
-    for parent in (candidate, *candidate.parents):
-        if os.path.lexists(parent) and _has_reparse_or_symlink(parent):
-            raise ToolPermissionDeniedError(
-                f"Symbolic links or junctions are prohibited: {parent}"
-            )
-
-    resolved_roots = tuple(r.resolve(strict=False) for r in allowed_roots)
-    resolved = candidate.resolve(strict=False)
-    if not any(resolved.is_relative_to(root) for root in resolved_roots):
-        raise ToolPermissionDeniedError(
-            f"Path escapes allowed filesystem roots: {resolved}"
-        )
-    return resolved
+    scope = FilesystemScope(
+        allowed_roots=allowed_roots,
+        allow_read=True,
+        allow_write=True,
+        allow_hidden=True,
+    )
+    return validate_scoped_path(raw_path, scope, require_write=False)
 
 
-def register_filesystem_tools(
-    registry: ToolRegistry, config: FilesystemConfig
-) -> None:
-    """Register typed read/list/search/mkdir/move/delete tools."""
+def register_filesystem_tools(registry: ToolRegistry, config: FilesystemConfig) -> None:
+    """Register typed read/list/search/mkdir/move/delete & Phase 10.1 tools."""
     roots = tuple(config.allowed_roots)
+    op = SafeFilesystemOperator(
+        FilesystemScope(
+            allowed_roots=roots,
+            allow_read=True,
+            allow_write=True,
+            allow_hidden=True,
+            max_file_bytes=config.max_read_bytes,
+            max_depth=config.max_depth,
+        )
+    )
 
     async def _fs_read(
         args: dict[str, Any], ctx: ToolExecutionContext
     ) -> dict[str, Any]:
         del ctx
-        target = resolve_safe_path(args["path"], roots)
-        if not target.is_file():
-            raise ToolExecutionError(f"File does not exist: {target.name}")
-        size = target.stat().st_size
-        if size > config.max_read_bytes:
-            raise ToolExecutionError(
-                f"File exceeds max_read_bytes ({size} > {config.max_read_bytes})"
-            )
-        content = await asyncio.to_thread(target.read_text, encoding="utf-8")
-        return {"path": str(target), "content": content}
+        try:
+            return await op.read_file(args["path"])
+        except ToolExecutionError as exc:
+            msg = str(exc)
+            if "max_file_bytes" in msg:
+                raise ToolExecutionError(
+                    msg.replace("max_file_bytes", "max_read_bytes")
+                ) from exc
+            raise
 
     async def _fs_list(
         args: dict[str, Any], ctx: ToolExecutionContext
     ) -> dict[str, Any]:
         del ctx
-        target = resolve_safe_path(args["path"], roots)
-        if not target.is_dir():
-            raise ToolExecutionError(f"Directory does not exist: {target.name}")
-        entries = sorted(
-            p.name
-            for p in target.iterdir()
-            if not _has_reparse_or_symlink(p)
-        )
-        return {"path": str(target), "entries": entries}
+        return await op.list_directory(args["path"], recursive=False)
 
     async def _fs_search(
         args: dict[str, Any], ctx: ToolExecutionContext
@@ -140,32 +115,23 @@ def register_filesystem_tools(
         args: dict[str, Any], ctx: ToolExecutionContext
     ) -> dict[str, Any]:
         del ctx
-        target = resolve_safe_path(args["path"], roots)
-        await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
-        return {"path": str(target), "created": True}
+        return await op.create_directory(args["path"])
 
     async def _fs_move(
         args: dict[str, Any], ctx: ToolExecutionContext
     ) -> dict[str, Any]:
         del ctx
-        src = resolve_safe_path(args["src"], roots)
-        dst = resolve_safe_path(args["dst"], roots)
-        if not src.exists():
-            raise ToolExecutionError(f"Source does not exist: {src.name}")
-        if dst.exists():
-            raise ToolExecutionError(f"Destination already exists: {dst.name}")
-        await asyncio.to_thread(src.replace, dst)
-        return {"src": str(src), "dst": str(dst), "moved": True}
+        res = await op.rename_path(args["src"], args["dst"])
+        return {"src": res["src"], "dst": res["dst"], "moved": True}
 
     async def _fs_delete(
         args: dict[str, Any], ctx: ToolExecutionContext
     ) -> dict[str, Any]:
         del ctx
-        target = resolve_safe_path(args["path"], roots)
-        if not target.is_file():
-            raise ToolExecutionError(f"Target file does not exist: {target.name}")
-        await asyncio.to_thread(target.unlink)
-        return {"path": str(target), "deleted": True}
+        resolve_safe_path(args["path"], roots)
+        raise ToolExecutionError(
+            "Permanent deletion is disabled in Phase 10.1; use fs.trash instead"
+        )
 
     registry.register(
         ToolSpec(
@@ -175,6 +141,10 @@ def register_filesystem_tools(
             capabilities=frozenset({ToolCapability.FILESYSTEM_READ}),
             risk_level=ToolRiskLevel.READ_ONLY,
             max_output_bytes=config.max_read_bytes + 4096,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_read,
     )
@@ -185,6 +155,10 @@ def register_filesystem_tools(
             output_schema={"path": str, "entries": list},
             capabilities=frozenset({ToolCapability.FILESYSTEM_READ}),
             risk_level=ToolRiskLevel.READ_ONLY,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_list,
     )
@@ -195,6 +169,10 @@ def register_filesystem_tools(
             output_schema={"matches": list},
             capabilities=frozenset({ToolCapability.FILESYSTEM_READ}),
             risk_level=ToolRiskLevel.READ_ONLY,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_search,
     )
@@ -205,6 +183,10 @@ def register_filesystem_tools(
             output_schema={"path": str, "created": bool},
             capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
             risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_mkdir,
     )
@@ -214,7 +196,11 @@ def register_filesystem_tools(
             input_schema={"src": str, "dst": str},
             output_schema={"src": str, "dst": str, "moved": bool},
             capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
-            risk_level=ToolRiskLevel.DESTRUCTIVE,
+            risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_move,
     )
@@ -223,8 +209,115 @@ def register_filesystem_tools(
             tool_id="fs.delete",
             input_schema={"path": str},
             output_schema={"path": str, "deleted": bool},
-            capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
+            capabilities=frozenset(
+                {ToolCapability.FILESYSTEM_WRITE, ToolCapability.DANGEROUS}
+            ),
             risk_level=ToolRiskLevel.DESTRUCTIVE,
+            reversibility=ReversibilityLevel.IRREVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.STRICT,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
         ),
         _fs_delete,
+    )
+
+    async def _fs_inspect(
+        args: dict[str, Any], ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        del ctx
+        return await op.inspect_path(args["path"])
+
+    async def _fs_create_file(
+        args: dict[str, Any], ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        del ctx
+        return await op.create_file(args["path"], args["content"])
+
+    async def _fs_edit(
+        args: dict[str, Any], ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        del ctx
+        return await op.edit_file(args["path"], args["old_text"], args["new_text"])
+
+    async def _fs_rename(
+        args: dict[str, Any], ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        del ctx
+        return await op.rename_path(args["src"], args["dst"])
+
+    async def _fs_trash(
+        args: dict[str, Any], ctx: ToolExecutionContext
+    ) -> dict[str, Any]:
+        del ctx
+        return await op.move_to_trash(args["path"])
+
+    registry.register(
+        ToolSpec(
+            tool_id="fs.inspect",
+            input_schema={"path": str},
+            output_schema={"path": str, "name": str, "kind": str, "size_bytes": int},
+            capabilities=frozenset({ToolCapability.FILESYSTEM_READ}),
+            risk_level=ToolRiskLevel.READ_ONLY,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
+        ),
+        _fs_inspect,
+    )
+    registry.register(
+        ToolSpec(
+            tool_id="fs.create_file",
+            input_schema={"path": str, "content": str},
+            output_schema={"path": str, "created": bool, "bytes_written": int},
+            capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
+            risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
+        ),
+        _fs_create_file,
+    )
+    registry.register(
+        ToolSpec(
+            tool_id="fs.edit",
+            input_schema={"path": str, "old_text": str, "new_text": str},
+            output_schema={"path": str, "edited": bool, "bytes_written": int},
+            capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
+            risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.COMPENSATABLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
+        ),
+        _fs_edit,
+    )
+    registry.register(
+        ToolSpec(
+            tool_id="fs.rename",
+            input_schema={"src": str, "dst": str},
+            output_schema={"src": str, "dst": str, "renamed": bool},
+            capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
+            risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
+        ),
+        _fs_rename,
+    )
+    registry.register(
+        ToolSpec(
+            tool_id="fs.trash",
+            input_schema={"path": str},
+            output_schema={"path": str, "trashed": bool},
+            capabilities=frozenset({ToolCapability.FILESYSTEM_WRITE}),
+            risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.SCOPED_FILESYSTEM,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=64),
+        ),
+        _fs_trash,
     )

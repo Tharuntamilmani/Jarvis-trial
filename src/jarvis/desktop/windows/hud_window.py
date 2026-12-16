@@ -84,7 +84,7 @@ class HudWindow(QWidget):
         root.addStretch(1)
 
         # Central focal orb + state readout
-        self.orb = OrbWidget()
+        self.orb = OrbWidget(self)
         self.orb.setFixedSize(280, 280)
         orb_row = QHBoxLayout()
         orb_row.addStretch(1)
@@ -103,13 +103,9 @@ class HudWindow(QWidget):
         controls_layout = QVBoxLayout(controls_card)
         controls_layout.setContentsMargins(16, 10, 16, 10)
         controls_layout.setSpacing(8)
-        self.voice_panel = VoiceControlsPanel(
-            self._state, self._voice, compact=True
-        )
+        self.voice_panel = VoiceControlsPanel(self._state, self._voice, compact=True)
         controls_layout.addWidget(self.voice_panel)
-        self.vision_panel = VisionControlsPanel(
-            self._state, self._vision, compact=True
-        )
+        self.vision_panel = VisionControlsPanel(self._state, self._vision, compact=True)
         controls_layout.addWidget(self.vision_panel)
         controls_row = QHBoxLayout()
         controls_row.addStretch(1)
@@ -181,9 +177,7 @@ class HudWindow(QWidget):
         for service, chip in self._chips.items():
             status = self._state.service_statuses.get(service)
             if status is not None:
-                chip.set_status(
-                    status, self._state.service_details.get(service, "")
-                )
+                chip.set_status(status, self._state.service_details.get(service, ""))
         if self._state.kill_switch_active:
             self._on_kill_switch(True)
         else:

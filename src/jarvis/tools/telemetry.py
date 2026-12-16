@@ -10,6 +10,10 @@ import time
 from typing import Any
 
 from jarvis.tools.models import (
+    AuditLevel,
+    ResourceRequirements,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolExecutionContext,
     ToolRiskLevel,
     ToolSpec,
@@ -78,7 +82,9 @@ class TelemetryCollector:
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 ram_pct = float(stat.dwMemoryLoad)
                 ram_total_mb = float(stat.ullTotalPhys) / (1024 * 1024)
-                ram_used_mb = float(stat.ullTotalPhys - stat.ullAvailPhys) / (1024 * 1024)
+                ram_used_mb = float(stat.ullTotalPhys - stat.ullAvailPhys) / (
+                    1024 * 1024
+                )
 
         disk = shutil.disk_usage(".")
         disk_pct = (disk.used / disk.total * 100.0) if disk.total else 0.0
@@ -121,6 +127,10 @@ def register_telemetry_tools(
             },
             capabilities=frozenset(),
             risk_level=ToolRiskLevel.READ_ONLY,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.READ_ONLY_LOCAL,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=32),
         ),
         _sample,
     )

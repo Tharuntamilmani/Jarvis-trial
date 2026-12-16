@@ -11,6 +11,12 @@ from jarvis.tools.filesystem import (
     resolve_safe_path,
 )
 from jarvis.tools.models import (
+    TOOL_SPEC_SCHEMA_VERSION,
+    AuditLevel,
+    InputLimits,
+    ResourceRequirements,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolCall,
     ToolCapability,
     ToolExecutionContext,
@@ -22,6 +28,7 @@ from jarvis.tools.models import (
     ToolRiskLevel,
     ToolSpec,
     ToolValidationError,
+    migrate_legacy_tool_spec,
     to_policy_risk,
 )
 from jarvis.tools.registry import ToolHandler, ToolRegistry
@@ -38,9 +45,15 @@ from jarvis.tools.telemetry import (
 
 __all__ = [
     "AllowedApp",
+    "AuditLevel",
     "ClipboardBackend",
     "FilesystemConfig",
+    "InputLimits",
+    "ResourceRequirements",
+    "ReversibilityLevel",
+    "SandboxProfile",
     "SystemToolsConfig",
+    "TOOL_SPEC_SCHEMA_VERSION",
     "TelemetryCollector",
     "TelemetrySnapshot",
     "ToolCall",
@@ -57,6 +70,7 @@ __all__ = [
     "ToolSpec",
     "ToolValidationError",
     "WindowsClipboardBackend",
+    "migrate_legacy_tool_spec",
     "register_clipboard_tools",
     "register_filesystem_tools",
     "register_system_tools",

@@ -222,9 +222,7 @@ async def test_local_success_never_contacts_cloud(tmp_path) -> None:
     settings = _settings(tmp_path)
     local = _local()
     cloud = _cloud()
-    router, _, bus, _ = _harness(
-        settings, [local, cloud], responder=_approve
-    )
+    router, _, bus, _ = _harness(settings, [local, cloud], responder=_approve)
     selected: list[ProviderSelected] = []
     proposals: list[CloudFallbackProposed] = []
     bus.subscribe(ProviderSelected, selected.append)
@@ -260,9 +258,7 @@ async def test_local_failure_without_groq_credentials_makes_no_cloud_attempt(
     settings = _settings(tmp_path)
     local = _local(outcomes=[ProviderUnavailable("Ollama service unreachable")])
     cloud = _cloud(configured=False)
-    router, _, bus, consent = _harness(
-        settings, [local, cloud], responder=_approve
-    )
+    router, _, bus, consent = _harness(settings, [local, cloud], responder=_approve)
     proposals: list[CloudFallbackProposed] = []
     bus.subscribe(CloudFallbackProposed, proposals.append)
 
@@ -557,11 +553,11 @@ async def test_total_budget_bounds_the_request(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_fresh_hard_down_skips_local_attempt(tmp_path) -> None:
     settings = _settings(tmp_path)
-    local = _local(health=ProviderHealth(False, "Ollama service unreachable", hard_down=True))
-    cloud = _cloud()
-    router, registry, _, _ = _harness(
-        settings, [local, cloud], responder=_approve
+    local = _local(
+        health=ProviderHealth(False, "Ollama service unreachable", hard_down=True)
     )
+    cloud = _cloud()
+    router, registry, _, _ = _harness(settings, [local, cloud], responder=_approve)
     await registry.refresh_health("ollama")
 
     outcome = await router.complete(_request())
@@ -574,7 +570,9 @@ async def test_fresh_hard_down_skips_local_attempt(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_stale_hard_down_never_suppresses_real_attempt(tmp_path) -> None:
     settings = _settings(tmp_path)
-    local = _local(health=ProviderHealth(False, "Ollama service unreachable", hard_down=True))
+    local = _local(
+        health=ProviderHealth(False, "Ollama service unreachable", hard_down=True)
+    )
     cloud = _cloud()
     router, registry, _, _ = _harness(settings, [local, cloud], responder=_approve)
     await registry.refresh_health("ollama")
@@ -731,7 +729,7 @@ async def test_groq_failure_does_not_switch_back_to_local(tmp_path) -> None:
         await router.complete(_request())
 
     assert local.chat_calls == 3  # no extra local attempt after Groq failed
-    assert cloud.chat_calls == 3
+    assert cloud.chat_calls == 1  # single-use consent: never auto-retries cloud
 
 
 @pytest.mark.asyncio
@@ -757,9 +755,7 @@ async def test_explicit_model_override_reaches_provider(tmp_path) -> None:
     selected: list[ProviderSelected] = []
     bus.subscribe(ProviderSelected, selected.append)
 
-    await router.complete(
-        _request(), provider="groq", model="llama-3.1-8b-instant"
-    )
+    await router.complete(_request(), provider="groq", model="llama-3.1-8b-instant")
 
     assert cloud.calls[0].model == "llama-3.1-8b-instant"
     assert selected[0].model == "llama-3.1-8b-instant"
@@ -802,9 +798,7 @@ def _groq_with_transport(settings, captured: list[dict]) -> GroqProvider:
             },
         )
 
-    provider = GroqProvider(
-        settings, transport=httpx.MockTransport(fake_handler)
-    )
+    provider = GroqProvider(settings, transport=httpx.MockTransport(fake_handler))
     provider.is_configured = lambda: True  # bypass DPAPI for this transport test
     provider._auth_headers = lambda: {"Authorization": "Bearer test-key"}
     return provider
@@ -881,9 +875,7 @@ async def test_cloud_retry_revalidates_every_serialized_body(tmp_path) -> None:
             200,
             json={
                 "model": settings.groq_model,
-                "choices": [
-                    {"message": {"content": "ok"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
                 "usage": {"total_tokens": 3},
             },
         )
@@ -907,14 +899,13 @@ async def test_cloud_retry_revalidates_every_serialized_body(tmp_path) -> None:
     )
 
     try:
-        outcome = await router.complete(_request())
+        with pytest.raises(ProviderRateLimited):
+            await router.complete(_request())
     finally:
         await groq.aclose()
 
-    assert outcome.provider == "groq"
-    assert outcome.retries == 1
-    assert delays[-1] == 1.0  # Retry-After honored on the cloud attempt
-    assert len(bodies) == 2  # both attempts validated and transmitted
+    assert len(bodies) == 1  # single-use consent: no cloud retry on 429
+    assert len(bodies[0]["messages"]) == 2
     for body in bodies:
         assert [m["role"] for m in body["messages"]] == ["system", "user"]
         assert body["messages"][1]["content"] == CURRENT

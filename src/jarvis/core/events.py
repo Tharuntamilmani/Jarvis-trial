@@ -27,11 +27,7 @@ class Event:
 
     def as_dict(self) -> dict[str, Any]:
         """Serialise the event payload (excluding the timestamp)."""
-        return {
-            k: v
-            for k, v in dataclasses.asdict(self).items()
-            if k != "timestamp"
-        }
+        return {k: v for k, v in dataclasses.asdict(self).items() if k != "timestamp"}
 
 
 def _to_snake_case(name: str) -> str:
@@ -119,6 +115,22 @@ class AuditRecordWritten(Event):
 
     action: str = ""
     result: str = ""
+
+
+@dataclass(frozen=True)
+class AuditSubsystemDegraded(Event):
+    """Post-execution audit persistence failed; consequential tools are blocked."""
+
+    reason: str = ""
+    pending_spool_count: int = 0
+    spool_path: str = ""
+
+
+@dataclass(frozen=True)
+class AuditSubsystemRecovered(Event):
+    """Emergency audit spool reconciled and healthy persistence restored."""
+
+    reconciled_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,6 +239,10 @@ class CloudFallbackProposed(Event):
     payload_preview: str = ""  # exact outbound scope, human-safe
     payload_fingerprint: str = ""  # sha256 binding consent ↔ payload
     scope: str = ""  # scope description
+    expires_at: float = 0.0
+    ttl_seconds: float = 0.0
+    one_time: bool = True
+    monotonic_deadline: float = 0.0
 
 
 @dataclass(frozen=True)

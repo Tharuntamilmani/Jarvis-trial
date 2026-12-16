@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.tools.models import (
+    AuditLevel,
+    ResourceRequirements,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolCapability,
     ToolExecutionContext,
     ToolExecutionError,
@@ -120,6 +124,10 @@ def register_system_tools(
             output_schema={"apps": list},
             capabilities=frozenset({ToolCapability.PROCESS}),
             risk_level=ToolRiskLevel.READ_ONLY,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.READ_ONLY_LOCAL,
+            audit_level=AuditLevel.STANDARD,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=32),
         ),
         _list_apps,
     )
@@ -132,6 +140,10 @@ def register_system_tools(
             capabilities=frozenset({ToolCapability.PROCESS}),
             risk_level=ToolRiskLevel.STATE_CHANGING,
             command_param="app_id",
+            reversibility=ReversibilityLevel.COMPENSATABLE,
+            sandbox_profile=SandboxProfile.SYSTEM_PROCESS,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=128),
         ),
         _launch_app,
     )
@@ -142,6 +154,10 @@ def register_system_tools(
             output_schema={"text": str, "bytes_processed": int},
             capabilities=frozenset({ToolCapability.SYSTEM_SETTINGS}),
             risk_level=ToolRiskLevel.STATE_CHANGING,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.READ_ONLY_LOCAL,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=2, memory_mb=256),
         ),
         _screenshot_ocr,
     )

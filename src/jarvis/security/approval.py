@@ -51,6 +51,7 @@ class ApprovalService:
         self._responders: list[ApprovalResponder] = []
         self._pending: dict[str, asyncio.Future[bool]] = {}
         self._grants: dict[str, ApprovalGrant] = {}
+        self._invalidated_epoch = 0
         self._bus.subscribe(KillSwitchTriggered, self._on_kill_switch)
 
     # -- Responder management --------------------------------------------------
@@ -97,9 +98,7 @@ class ApprovalService:
             )
 
         effective_timeout = (
-            self._settings.approval_timeout_seconds
-            if timeout is None
-            else timeout
+            self._settings.approval_timeout_seconds if timeout is None else timeout
         )
         request_id = uuid.uuid4().hex
         event = ApprovalRequested(
@@ -115,13 +114,14 @@ class ApprovalService:
             timeout_seconds=float(effective_timeout),
         )
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        start_epoch = self._invalidated_epoch
         self._pending[request_id] = future
         await self._bus.publish(event)
         try:
             granted = await self._await_decision(event, future, effective_timeout)
         finally:
             self._pending.pop(request_id, None)
-        if not granted:
+        if not granted or self._invalidated_epoch != start_epoch:
             raise ApprovalDeniedError(f"action {action!r} was not approved")
 
         self._grants[request_id] = ApprovalGrant(
@@ -131,9 +131,7 @@ class ApprovalService:
         )
         return request_id
 
-    def verify_and_consume(
-        self, request_id: str, expected_fingerprint: str
-    ) -> bool:
+    def verify_and_consume(self, request_id: str, expected_fingerprint: str) -> bool:
         """Verify single-use, unexpired, exact-payload grant and consume it."""
         if self._lifecycle is not None and self._lifecycle.kill_switch_active:
             self._grants.clear()
@@ -211,6 +209,21 @@ class ApprovalService:
     async def _on_kill_switch(self, event: KillSwitchTriggered) -> None:
         del event
         self.close()
+
+    def invalidate_all(self, reason: str = "") -> None:
+        """Invalidate all pending approvals and unused grants (e.g. policy change)."""
+        self._invalidated_epoch += 1
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.set_result(False)
+        self._pending.clear()
+        if self._grants:
+            log.info(
+                "invalidating %d approval grant(s): %s",
+                len(self._grants),
+                reason or "reset",
+            )
+        self._grants.clear()
 
     def close(self) -> None:
         """Fail all pending requests and invalidate unused grants."""

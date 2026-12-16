@@ -20,7 +20,11 @@ from jarvis.security.permissions import Capability, PermissionPolicy
 from jarvis.security.sandbox import ExecutionSandbox
 from jarvis.tools import ToolCall, ToolPermissionDeniedError, ToolRegistry
 from jarvis.tools.clipboard import register_clipboard_tools
-from jarvis.tools.filesystem import FilesystemConfig, register_filesystem_tools, resolve_safe_path
+from jarvis.tools.filesystem import (
+    FilesystemConfig,
+    register_filesystem_tools,
+    resolve_safe_path,
+)
 from jarvis.tools.system import AllowedApp, SystemToolsConfig, register_system_tools
 from jarvis.tools.telemetry import TelemetryCollector, register_telemetry_tools
 
@@ -119,13 +123,15 @@ async def test_filesystem_tools_through_sandbox(tmp_path: Path) -> None:
     )
     assert "hello.txt" in res_list.output["entries"]
 
-    # Destructive fs.delete requires policy grant + approval
+    # Destructive fs.delete requires DANGEROUS capability + policy grant + approval,
+    # and Phase 10.1 disables permanent deletion in favor of fs.trash.
+    from jarvis.tools.models import ToolExecutionError
+
+    sb._policy.granted_capabilities.add(Capability.DANGEROUS)  # noqa: SLF001
     sb._policy.granted_tools.add("fs.delete")  # noqa: SLF001
-    res_del = await sb.execute(
-        ToolCall(tool_id="fs.delete", arguments={"path": str(sample)})
-    )
-    assert res_del.output["deleted"] is True
-    assert not sample.exists()
+    with pytest.raises(ToolExecutionError, match="Permanent deletion is disabled"):
+        await sb.execute(ToolCall(tool_id="fs.delete", arguments={"path": str(sample)}))
+    assert sample.exists()
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ import ctypes
 import ctypes.wintypes as wt
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 from jarvis.config import Settings
@@ -24,6 +25,29 @@ from jarvis.monitoring.logging import get_logger
 log = get_logger(__name__)
 
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
+_GEN_LOCK = threading.Lock()
+_DIR_GENERATIONS: dict[Path, int] = {}
+
+
+def _norm_dir(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _bump_generation(path: Path) -> int:
+    key = _norm_dir(path)
+    with _GEN_LOCK:
+        nxt = _DIR_GENERATIONS.get(key, 0) + 1
+        _DIR_GENERATIONS[key] = nxt
+        return nxt
+
+
+def _read_generation(path: Path) -> int:
+    key = _norm_dir(path)
+    with _GEN_LOCK:
+        return _DIR_GENERATIONS.get(key, 0)
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -45,6 +69,16 @@ class CredentialStore:
         self._settings = settings
         self._dir = self._secrets_dir(settings)
 
+    @property
+    def generation(self) -> int:
+        """Monotonic in-process generation for this secrets directory."""
+        return _read_generation(self._dir)
+
+    @classmethod
+    def generation_for(cls, settings: Settings | None = None) -> int:
+        """Return the current generation for ``settings``'s secrets directory."""
+        return _read_generation(cls._secrets_dir(settings))
+
     @staticmethod
     def _secrets_dir(settings: Settings | None) -> Path:
         if settings is not None:
@@ -63,6 +97,7 @@ class CredentialStore:
         self._dir.mkdir(parents=True, exist_ok=True)
         target = self._dir / f"{name}.bin"
         target.write_bytes(encrypted)
+        _bump_generation(self._dir)
         log.info("stored secret: %s", name)
 
     def load_secret(self, name: str) -> str | None:
@@ -74,6 +109,7 @@ class CredentialStore:
             decrypted = _dpapi_unprotect(target.read_bytes())
             return decrypted.decode("utf-8")
         except Exception as exc:  # noqa: BLE001
+            _bump_generation(self._dir)
             raise CredentialStoreError(f"failed to decrypt secret {name!r}") from exc
 
     def delete_secret(self, name: str) -> bool:
@@ -82,6 +118,7 @@ class CredentialStore:
         if not target.exists():
             return False
         target.unlink()
+        _bump_generation(self._dir)
         log.info("deleted secret: %s", name)
         return True
 

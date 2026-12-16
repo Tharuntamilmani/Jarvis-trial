@@ -242,7 +242,9 @@ async def test_local_stream_yields_routed_then_events_without_cloud(tmp_path) ->
     assert isinstance(events[1], StreamStart)
     assert [e.text for e in events if isinstance(e, Token)] == ["hello", " world"]
     assert isinstance(events[-1], StreamDone)
-    assert local.stream_calls[0].messages == _request().messages  # history allowed locally
+    assert (
+        local.stream_calls[0].messages == _request().messages
+    )  # history allowed locally
     assert cloud.stream_calls == []
     assert [event.provider for event in selected] == ["ollama"]
     assert local.closed == 1
@@ -286,7 +288,9 @@ async def test_pre_start_transient_failure_is_retried_then_streams(tmp_path) -> 
 
 
 @pytest.mark.asyncio
-async def test_stream_without_terminal_after_start_yields_stream_error(tmp_path) -> None:
+async def test_stream_without_terminal_after_start_yields_stream_error(
+    tmp_path,
+) -> None:
     settings = _settings(tmp_path)
 
     async def factory(request: ChatRequest) -> AsyncIterator[object]:
@@ -447,7 +451,7 @@ async def test_explicit_groq_failure_never_switches_to_local(tmp_path) -> None:
     with pytest.raises(ProviderUnavailable):
         await _collect(router, _request(), provider="groq")
 
-    assert len(cloud.stream_calls) == 2  # one bounded retry, still no fallback
+    assert len(cloud.stream_calls) == 1  # single-use consent: no retry, no fallback
     assert local.stream_calls == []
 
 

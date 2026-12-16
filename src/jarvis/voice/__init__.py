@@ -29,11 +29,14 @@ from jarvis.voice.stt import (
     TranscriptSegment,
 )
 from jarvis.voice.tts import (
+    KokoroConfig,
+    KokoroTTSEngine,
     PiperTTSEngine,
     SpeechSynthesizer,
     TTSConfig,
     TTSEngine,
     TTSError,
+    create_tts_engine,
     split_sentences,
 )
 from jarvis.voice.vad import EnergyVAD, VADEngine, VADEvent, VADEventType
@@ -54,6 +57,8 @@ __all__ = [
     "BoundedAudioBuffer",
     "EnergyVAD",
     "FasterWhisperSTT",
+    "KokoroConfig",
+    "KokoroTTSEngine",
     "LatencyStats",
     "OpenWakeWordEngine",
     "PiperTTSEngine",
@@ -79,6 +84,7 @@ __all__ = [
     "WakeWordConfig",
     "WakeWordEngine",
     "compute_rms_s16",
+    "create_tts_engine",
     "resample_pcm_s16",
     "split_sentences",
 ]

@@ -7,6 +7,10 @@ import ctypes
 from typing import Any, Protocol, runtime_checkable
 
 from jarvis.tools.models import (
+    AuditLevel,
+    ResourceRequirements,
+    ReversibilityLevel,
+    SandboxProfile,
     ToolCapability,
     ToolExecutionContext,
     ToolExecutionError,
@@ -88,16 +92,12 @@ def register_clipboard_tools(
     """Register clipboard read/write/clear tools with explicit approval."""
     clip = backend or WindowsClipboardBackend()
 
-    async def _read(
-        args: dict[str, Any], ctx: ToolExecutionContext
-    ) -> dict[str, Any]:
+    async def _read(args: dict[str, Any], ctx: ToolExecutionContext) -> dict[str, Any]:
         del args, ctx
         text = await asyncio.to_thread(clip.read_text)
         return {"text": text[:max_chars], "truncated": len(text) > max_chars}
 
-    async def _write(
-        args: dict[str, Any], ctx: ToolExecutionContext
-    ) -> dict[str, Any]:
+    async def _write(args: dict[str, Any], ctx: ToolExecutionContext) -> dict[str, Any]:
         del ctx
         text = str(args["text"])
         if len(text) > max_chars:
@@ -107,9 +107,7 @@ def register_clipboard_tools(
         await asyncio.to_thread(clip.write_text, text)
         return {"written": True, "length": len(text)}
 
-    async def _clear(
-        args: dict[str, Any], ctx: ToolExecutionContext
-    ) -> dict[str, Any]:
+    async def _clear(args: dict[str, Any], ctx: ToolExecutionContext) -> dict[str, Any]:
         del args, ctx
         await asyncio.to_thread(clip.clear)
         return {"cleared": True}
@@ -122,6 +120,10 @@ def register_clipboard_tools(
             capabilities=frozenset({ToolCapability.CLIPBOARD}),
             risk_level=ToolRiskLevel.STATE_CHANGING,
             requires_approval=True,
+            reversibility=ReversibilityLevel.REVERSIBLE,
+            sandbox_profile=SandboxProfile.CLIPBOARD_LOCAL,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=32),
         ),
         _read,
     )
@@ -133,6 +135,10 @@ def register_clipboard_tools(
             capabilities=frozenset({ToolCapability.CLIPBOARD}),
             risk_level=ToolRiskLevel.STATE_CHANGING,
             requires_approval=True,
+            reversibility=ReversibilityLevel.COMPENSATABLE,
+            sandbox_profile=SandboxProfile.CLIPBOARD_LOCAL,
+            audit_level=AuditLevel.CONSEQUENTIAL,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=32),
         ),
         _write,
     )
@@ -141,9 +147,15 @@ def register_clipboard_tools(
             tool_id="clipboard.clear",
             input_schema={},
             output_schema={"cleared": bool},
-            capabilities=frozenset({ToolCapability.CLIPBOARD}),
+            capabilities=frozenset(
+                {ToolCapability.CLIPBOARD, ToolCapability.DANGEROUS}
+            ),
             risk_level=ToolRiskLevel.DESTRUCTIVE,
             requires_approval=True,
+            reversibility=ReversibilityLevel.IRREVERSIBLE,
+            sandbox_profile=SandboxProfile.CLIPBOARD_LOCAL,
+            audit_level=AuditLevel.STRICT,
+            resource_requirements=ResourceRequirements(cpu_threads=1, memory_mb=32),
         ),
         _clear,
     )

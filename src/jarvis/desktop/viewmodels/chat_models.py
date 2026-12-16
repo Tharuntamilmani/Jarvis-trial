@@ -28,9 +28,7 @@ STATUS_INTERRUPTED = "interrupted"
 # Statuses that must never be supplied to a provider as a finished answer.
 # ``pending`` and ``interrupted`` were added in Stage 2.8; ``interrupted``
 # content is a preserved partial response, not a completed assistant turn.
-NON_HISTORY_STATUSES = frozenset(
-    {STATUS_PENDING, STATUS_STREAMING, STATUS_INTERRUPTED}
-)
+NON_HISTORY_STATUSES = frozenset({STATUS_PENDING, STATUS_STREAMING, STATUS_INTERRUPTED})
 
 
 @dataclass
@@ -75,6 +73,10 @@ class ConsentRequest:
     scope: str
     fingerprint: str
     created_at: datetime = field(default_factory=datetime.now)
+    expires_at: float = 0.0
+    ttl_seconds: float = 0.0
+    one_time: bool = True
+    monotonic_deadline: float = 0.0
 
 
 def build_local_history(
@@ -134,6 +136,5 @@ def build_local_history(
         selected.pop(0)
 
     return [
-        ChatMessage(role=message.role, content=message.content)
-        for message in selected
+        ChatMessage(role=message.role, content=message.content) for message in selected
     ]

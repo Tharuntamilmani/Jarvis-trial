@@ -17,8 +17,10 @@ secrets or full URLs.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Callable
 import json
-from typing import AsyncIterator
+import threading
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -52,7 +54,7 @@ log = get_logger(__name__)
 # these; these are transport-level guards.
 _CONNECT_TIMEOUT = 5.0
 _HEALTH_TIMEOUT = 3.0
-_CHAT_READ_TIMEOUT = 90.0   # applies between stream chunks / non-stream wait
+_CHAT_READ_TIMEOUT = 90.0  # applies between stream chunks / non-stream wait
 _WRITE_TIMEOUT = 10.0
 _POOL_TIMEOUT = 5.0
 
@@ -75,21 +77,37 @@ class OllamaProvider(LLMProvider):
         # answer channel streams directly; enabled models otherwise spend
         # the token budget on a separate "thinking" channel first.
         self._think = getattr(settings, "ollama_think", False)
+        self._chat_read_timeout = float(
+            getattr(settings, "ollama_chat_read_timeout_seconds", _CHAT_READ_TIMEOUT)
+        )
+        self._cold_load_timeout = float(
+            getattr(settings, "ollama_cold_load_timeout_seconds", 180.0)
+        )
+        self._ps_timeout = float(getattr(settings, "ollama_ps_timeout_seconds", 15.0))
+        self._unload_timeout = float(
+            getattr(settings, "resource_ollama_unload_timeout_seconds", 30.0)
+        )
+        self._warm_models: set[str] = set()
+        self._warm_lock = threading.Lock()
+        self._warm_probe: Callable[[str], bool] | None = None
         self.capabilities = ProviderCapabilities(
             streaming=True,
             tools=True,
             context_size=8192,
             privacy=PrivacyLevel.LOCAL,
         )
+        parsed_host = (urlsplit(self._host).hostname or "").lower()
+        is_loopback = parsed_host in {"localhost", "127.0.0.1", "::1"}
         self._client = httpx.AsyncClient(
             base_url=self._host,
             timeout=httpx.Timeout(
                 connect=_CONNECT_TIMEOUT,
-                read=_CHAT_READ_TIMEOUT,
+                read=self._chat_read_timeout,
                 write=_WRITE_TIMEOUT,
                 pool=_POOL_TIMEOUT,
             ),
             transport=transport,
+            trust_env=not is_loopback,
         )
 
     # -- Lifecycle ----------------------------------------------------------------
@@ -102,6 +120,38 @@ class OllamaProvider(LLMProvider):
 
     def _resolve_model(self, model: str | None) -> str:
         return model or self._default_model
+
+    def set_warm_probe(self, probe: Callable[[str], bool] | None) -> None:
+        """Attach an authoritative external warm-model check (e.g. ResourceOrchestrator)."""
+        self._warm_probe = probe
+
+    def _mark_warm(self, model: str) -> None:
+        with self._warm_lock:
+            self._warm_models.add(model)
+
+    def _evict_warm(self, model: str) -> None:
+        with self._warm_lock:
+            self._warm_models.discard(model)
+
+    def _is_model_warm(self, model: str) -> bool:
+        if self._warm_probe is not None:
+            return bool(self._warm_probe(model))
+        with self._warm_lock:
+            return model in self._warm_models
+
+    def _request_http_timeout(self, request: ChatRequest, model: str) -> httpx.Timeout:
+        if request.timeout is not None:
+            read_timeout = float(request.timeout)
+        elif self._is_model_warm(model):
+            read_timeout = self._chat_read_timeout
+        else:
+            read_timeout = self._cold_load_timeout
+        return httpx.Timeout(
+            connect=_CONNECT_TIMEOUT,
+            read=read_timeout,
+            write=_WRITE_TIMEOUT,
+            pool=_POOL_TIMEOUT,
+        )
 
     @staticmethod
     def _is_think_rejection(detail: str) -> bool:
@@ -194,7 +244,9 @@ class OllamaProvider(LLMProvider):
                 for item in payload.get("models", [])
             )
         except Exception:  # noqa: BLE001
-            return ProviderHealth(available=False, detail="malformed response from /api/tags")
+            return ProviderHealth(
+                available=False, detail="malformed response from /api/tags"
+            )
         return ProviderHealth(available=True, detail="connected", models=models)
 
     async def list_models(self) -> list[ModelInfo]:
@@ -203,28 +255,78 @@ class OllamaProvider(LLMProvider):
             raise ProviderUnavailable(health.detail or "Ollama unavailable")
         return list(health.models)
 
+    async def list_running_models(self) -> list[dict[str, object]]:
+        """Query Ollama ``/api/ps`` to observe loaded models and ``size_vram``."""
+        try:
+            response = await self._client.get(
+                "/api/ps", timeout=httpx.Timeout(self._ps_timeout)
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise self._map_request_error(exc) from exc
+        if response.status_code != 200:
+            raise await self._error_for_status(response)
+        try:
+            payload = response.json()
+            models = payload.get("models", [])
+            parsed = [dict(m) for m in models if isinstance(m, dict)]
+            with self._warm_lock:
+                self._warm_models = {
+                    str(m.get("name", "")) for m in parsed if m.get("name")
+                }
+            return parsed
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderResponseError("malformed response from /api/ps") from exc
+
+    async def unload_model(self, model: str) -> None:
+        """Request immediate model unload via ``keep_alive: 0``."""
+        self._evict_warm(model)
+        try:
+            response = await self._client.post(
+                "/api/chat",
+                json={"model": model, "messages": [], "keep_alive": 0, "stream": False},
+                timeout=httpx.Timeout(self._unload_timeout),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise self._map_request_error(exc) from exc
+        if response.status_code != 200:
+            raise await self._error_for_status(response)
+
     # -- Non-streaming chat ------------------------------------------------------------
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
+        model = self._resolve_model(request.model)
+        req_timeout = self._request_http_timeout(request, model)
         body = self._build_body(request, stream=False, include_think=True)
         try:
-            response = await self._client.post("/api/chat", json=body)
+            response = await self._client.post(
+                "/api/chat", json=body, timeout=req_timeout
+            )
         except Exception as exc:  # noqa: BLE001
-            raise self._map_request_error(exc) from exc
+            mapped = self._map_request_error(exc)
+            if isinstance(mapped, ProviderTimeout):
+                self._evict_warm(model)
+            raise mapped from exc
         if response.status_code == 400:
             detail = ""
             try:
                 payload = response.json()
-                detail = str(payload.get("error", "")) if isinstance(payload, dict) else ""
+                detail = (
+                    str(payload.get("error", "")) if isinstance(payload, dict) else ""
+                )
             except Exception:  # noqa: BLE001
                 pass
             if self._is_think_rejection(detail):
                 # Non-thinking model: retry once without the think field.
                 body = self._build_body(request, stream=False, include_think=False)
                 try:
-                    response = await self._client.post("/api/chat", json=body)
+                    response = await self._client.post(
+                        "/api/chat", json=body, timeout=req_timeout
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    raise self._map_request_error(exc) from exc
+                    mapped = self._map_request_error(exc)
+                    if isinstance(mapped, ProviderTimeout):
+                        self._warm_models.discard(model)
+                    raise mapped from exc
         if response.status_code != 200:
             raise await self._error_for_status(response)
         try:
@@ -233,9 +335,10 @@ class OllamaProvider(LLMProvider):
             eval_count = int(payload.get("eval_count", 0) or 0)
         except Exception as exc:  # noqa: BLE001
             raise ProviderResponseError("malformed response from Ollama") from exc
+        self._mark_warm(model)
         return ChatResponse(
             content=content,
-            model=str(payload.get("model", self._resolve_model(request.model))),
+            model=str(payload.get("model", model)),
             provider=self.id,
             tokens_used=eval_count,
         )
@@ -246,10 +349,13 @@ class OllamaProvider(LLMProvider):
         self, request: ChatRequest
     ) -> AsyncIterator[StreamStart | Token | StreamDone | StreamError]:
         model = self._resolve_model(request.model)
+        req_timeout = self._request_http_timeout(request, model)
         body = self._build_body(request, stream=True, include_think=True)
         try:
             http_response = await self._client.send(
-                self._client.build_request("POST", "/api/chat", json=body),
+                self._client.build_request(
+                    "POST", "/api/chat", json=body, timeout=req_timeout
+                ),
                 stream=True,
             )
             if http_response.status_code == 400:
@@ -266,17 +372,20 @@ class OllamaProvider(LLMProvider):
                 if self._is_think_rejection(detail):
                     # Non-thinking model: retry once without the think field.
                     await http_response.aclose()
-                    body = self._build_body(
-                        request, stream=True, include_think=False
-                    )
+                    body = self._build_body(request, stream=True, include_think=False)
                     http_response = await self._client.send(
-                        self._client.build_request("POST", "/api/chat", json=body),
+                        self._client.build_request(
+                            "POST", "/api/chat", json=body, timeout=req_timeout
+                        ),
                         stream=True,
                     )
         except httpx.HTTPError as exc:
             # Connection-level failure: no stream was accepted, so no
             # events — raise the mapped error directly.
-            raise self._map_request_error(exc) from exc
+            mapped = self._map_request_error(exc)
+            if isinstance(mapped, ProviderTimeout):
+                self._evict_warm(model)
+            raise mapped from exc
         terminal_emitted = False
         try:
             if http_response.status_code != 200:
@@ -306,9 +415,7 @@ class OllamaProvider(LLMProvider):
                             "malformed NDJSON line from Ollama"
                         ) from exc
                     if not isinstance(record, dict):
-                        raise ProviderResponseError(
-                            "malformed NDJSON line from Ollama"
-                        )
+                        raise ProviderResponseError("malformed NDJSON line from Ollama")
                     saw_record = True
 
                     done = bool(record.get("done", False))
@@ -341,9 +448,7 @@ class OllamaProvider(LLMProvider):
                 try:
                     await lines.aclose()
                 except Exception:  # noqa: BLE001 - cleanup must not mask cancel
-                    log.warning(
-                        "failed to close Ollama line iterator", exc_info=True
-                    )
+                    log.warning("failed to close Ollama line iterator", exc_info=True)
 
             if not saw_record:
                 # A stream that closes without any record is a broken
@@ -351,6 +456,7 @@ class OllamaProvider(LLMProvider):
                 raise ProviderResponseError("Ollama stream ended without records")
 
             terminal_emitted = True
+            self._mark_warm(model)
             yield StreamDone(
                 request_id=request.request_id,
                 content="".join(parts),
@@ -358,13 +464,19 @@ class OllamaProvider(LLMProvider):
             )
         except Exception as exc:  # noqa: BLE001
             if not terminal_emitted:
-                mapped = self._map_request_error(exc) if isinstance(
-                    exc, httpx.HTTPError
-                ) else (
-                    exc
-                    if isinstance(exc, ProviderError)
-                    else ProviderResponseError(f"stream failed ({type(exc).__name__})")
+                mapped = (
+                    self._map_request_error(exc)
+                    if isinstance(exc, httpx.HTTPError)
+                    else (
+                        exc
+                        if isinstance(exc, ProviderError)
+                        else ProviderResponseError(
+                            f"stream failed ({type(exc).__name__})"
+                        )
+                    )
                 )
+                if isinstance(mapped, ProviderTimeout):
+                    self._evict_warm(model)
                 yield StreamError(request_id=request.request_id, error=mapped)
             else:
                 raise
@@ -373,5 +485,7 @@ class OllamaProvider(LLMProvider):
             # unchanged), and on aclose() — closing the HTTP response.
             await http_response.aclose()
 
-    def stream(self, request: ChatRequest) -> AsyncIterator[StreamStart | Token | StreamDone | StreamError]:
+    def stream(
+        self, request: ChatRequest
+    ) -> AsyncIterator[StreamStart | Token | StreamDone | StreamError]:
         return self._stream_events(request)
