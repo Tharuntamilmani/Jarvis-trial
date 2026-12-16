@@ -108,7 +108,7 @@ jobs:
 
   postgres-integration:
     name: PostgreSQL 16 + pgvector Integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -152,6 +152,9 @@ jobs:
 
       - name: Verify PostgreSQL 16, jarvis_test identity, pgvector, and Alembic migrations
         run: |
+          . /etc/os-release
+          echo "Runner OS: $PRETTY_NAME"
+          test "$VERSION_ID" = "24.04"
           echo "pg_dump path: $(command -v pg_dump)"
           echo "pg_restore path: $(command -v pg_restore)"
           pg_dump --version
