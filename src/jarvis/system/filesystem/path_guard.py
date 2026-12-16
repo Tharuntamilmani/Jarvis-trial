@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import sys
 
 from jarvis.system.filesystem.models import FilesystemScope
 from jarvis.tools.models import ToolPermissionDeniedError
@@ -62,7 +63,7 @@ def _check_windows_syntax(clean: str) -> None:
         raise ToolPermissionDeniedError("Invalid empty or null-byte path")
     if clean.startswith("\\\\") or clean.startswith("//") or clean.startswith("\\??\\"):
         raise ToolPermissionDeniedError("UNC and Windows device paths are prohibited")
-    if clean.startswith("\\") or clean.startswith("/"):
+    if clean.startswith("\\") or (sys.platform == "win32" and clean.startswith("/")):
         raise ToolPermissionDeniedError(
             "Root-relative paths without drive are prohibited"
         )
